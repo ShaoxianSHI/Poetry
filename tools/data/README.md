@@ -1,0 +1,21 @@
+# 第三方数据产物（来自 chinese-poetry/chinese-poetry）
+
+来源：<https://github.com/chinese-poetry/chinese-poetry>，commit `b8594f81a89752241442f2ce267d6f66f96704ee`（MIT License）。
+`tools/build_db.py` 在构建预置数据库时读取本目录文件。
+
+| 文件 | 内容 | 体积 |
+| :--- | :--- | ---: |
+| `cp_bios.json` | 作者简介（全唐诗作者小传 3,675 条 + 全宋诗作者小传 8,934 条 + 全宋词词人简介 1,563 条），已 OpenCC 繁转简，按姓名合并为 `{name: {tang/song/ci: text}}`，共 12,213 个姓名 | 3.34 MiB |
+| `cp_supplement.json` | 补缺诗词：现有库真正缺少的条目（目前仅 杜牧《清明》，来源《水墨唐诗》） | <1 KiB |
+| `cp_pingze.bin` | 平仄（`strains/`）：按现有库正文逐字对齐并打包，260,444 首诗词。二进制格式：`varint(delta poem_id) + varint(len) + blob`；blob 为若干行 `[1字节长度][2bit/字 小端: 平=0 仄=1 ○=2 ？=3]` | 4.90 MiB |
+| `cp_variants.json` | 异文：与 chinese-poetry 各版本（全唐诗/全宋诗/全宋词/御定全唐詩/元曲/花间集/南唐二主词/纳兰性德/曹操诗集/唐诗三百首/宋词三百首/诗经/楚辞）逐字比对后的差异字，键为现有库 `uuid` 十六进制；46,246 首诗、46,357 组差异。每条 `[来源编码串, "位置:本库字>异文;..."]`，位置为正文 token 字序号，`>异文` 前为空表示异文多出字 | 2.54 MiB |
+| `mao_poems.json` | 毛泽东诗词 126 首（含 4 首存疑篇目，来源集合标记为「毛泽东诗词（存疑）」）：来自 [Sam-byte1/jinzhao-android](https://github.com/Sam-byte1/jinzhao-android) commit `6eb0f0ee` 的 `assets/data/poems.json`（MIT License，诗词原文属公共领域），朝代记为「现代」，`volume`=诗体/词牌类别，`section`=创作时间 | 53 KiB |
+| `cipai_map.json` | 词牌映射：`{uuid_hex: 词牌名}`，共 21,474 首词（全宋词 + 花间集/南唐二主词 + 宋词三百首按正文比对；纳兰性德 251 首、毛泽东词 41 首按词牌名单/词条类别匹配），1,471 个词牌；另附 `top` 为词频前 8 名 | 0.97 MiB |
+
+`cp_bios.json` 中另含一条手工补充的「毛泽东」简介（`manual` 字段）。
+
+补充说明：
+- 平仄只保留能与现有库正文逐行对齐的 260,444 首（约 70.5%，唐/宋诗为主）；`data/` 原始 JSON 104 MiB，打包后 4.9 MiB。
+- 作者简介匹配规则（构建时执行）：作者朝代=唐 取 tang → ci → song；=宋 取 ci → song → tang；其余朝代不匹配。最终 11,947 / 13,413 位作者有简介。
+- 异文仅收录与现有库正文相似度 ≥ 0.85 的同诗版本；标点、换行不参与比较。
+- 生成脚本基于上述 commit 的原始仓库文件（`全唐诗/poet.*.json`、`宋词/ci.song.*.json`、`御定全唐詩/json/*.json`、`元曲/`、`五代诗词/`、`纳兰性德/`、`曹操诗集/`、`唐诗三百首`、`宋词三百首`、`诗经/`、`楚辞/`、`全唐诗/authors.*.json`、`宋词/author.song.json`、`strains/json/*.json`、`水墨唐诗/shuimotangshi.json`），逐条与 `dataset/volumes/` 构建出的数据库比对生成。

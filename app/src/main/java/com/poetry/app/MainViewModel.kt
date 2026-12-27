@@ -1,0 +1,300 @@
+package com.poetry.app
+
+import android.app.Application
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.poetry.app.data.AuthorItem
+import com.poetry.app.data.CipaiItem
+import com.poetry.app.data.DynastyItem
+import com.poetry.app.data.PoemSummary
+import com.poetry.app.data.PoetryRepository
+import com.poetry.app.data.SearchCondition
+import com.poetry.app.data.SearchField
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+sealed interface DbState {
+    data class Preparing(val progress: Float) : DbState
+    data class Error(val message: String) : DbState
+    data object Ready : DbState
+}
+
+sealed interface Route {
+    data object SearchTab : Route
+    data object AuthorsTab : Route
+    data class Poem(val id: Long, val terms: List<String> = emptyList()) : Route
+    data class Author(val id: Long, val name: String) : Route
+}
+
+data class SearchUiState(
+    /** 输入框中正在输入的文字(尚未成为条件胶囊) */
+    val input: String = "",
+    /** 输入框最左侧下拉选中的搜索对象 */
+    val field: SearchField = SearchField.KEYWORD,
+    /** 已添加的搜索条件胶囊(AND 关系) */
+    val conditions: List<SearchCondition> = emptyList(),
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    /** 需要高亮的词(关键词词项 + 标题条件) */
+    val highlightTerms: List<String> = emptyList(),
+    val poems: List<PoemSummary> = emptyList(),
+    val total: Int = 0,
+    val authorHits: List<AuthorItem> = emptyList(),
+    val searched: Boolean = false,
+    val usedFts: Boolean = true,
+    val likeFallback: Boolean = false,
+    val error: String? = null,
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as PoetryApplication
+    private val repo: PoetryRepository = app.repository
+
+    val dbState = MutableStateFlow<DbState>(DbState.Preparing(0f))
+    val tab = MutableStateFlow<Route>(Route.SearchTab)
+    val backStack = MutableStateFlow<List<Route>>(emptyList())
+    val searchState = MutableStateFlow(SearchUiState())
+    val dynasties = MutableStateFlow<List<DynastyItem>>(emptyList())
+    val cipaiList = MutableStateFlow<List<CipaiItem>>(emptyList())
+    val randomLoading = MutableStateFlow(false)
+
+    private var searchJob: Job? = null
+    private var prepareJob: Job? = null
+
+    init {
+        prepare()
+    }
+
+    // ------------------------------------------------------------------ 启动初始化
+
+    fun prepare() {
+        if (prepareJob?.isActive == true) return
+        prepareJob = viewModelScope.launch {
+            dbState.value = DbState.Preparing(0f)
+            try {
+                app.database.prepare { p -> dbState.value = DbState.Preparing(p) }
+                repo.ensureReady()
+                dynasties.value = repo.listDynasties()
+                cipaiList.value = repo.topCipai(8)
+                dbState.value = DbState.Ready
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                Log.e(TAG, "数据库初始化失败", t)
+                dbState.value = DbState.Error(t.message ?: "数据库初始化失败")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 导航
+
+    fun openTab(route: Route) {
+        backStack.value = emptyList()
+        tab.value = route
+    }
+
+    fun push(route: Route) {
+        backStack.update { it + route }
+    }
+
+    fun pop() {
+        backStack.update { if (it.isEmpty()) it else it.dropLast(1) }
+    }
+
+    fun openPoem(id: Long, terms: List<String> = emptyList()) {
+        push(Route.Poem(id, terms))
+    }
+
+    fun openRandomPoem() {
+        if (randomLoading.value) return
+        viewModelScope.launch {
+            randomLoading.value = true
+            try {
+                val id = repo.randomPoemId()
+                if (id != null) openPoem(id)
+            } finally {
+                randomLoading.value = false
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 搜索
+
+    fun onInputChange(text: String) {
+        searchState.update { it.copy(input = text) }
+    }
+
+    fun onFieldChange(field: SearchField) {
+        searchState.update { it.copy(field = field) }
+    }
+
+    /**
+     * 放大镜 / 回车 / 输入框下方「搜索」按钮:
+     * 输入框有文字 -> 生成条件胶囊并搜索; 输入框为空 -> 用已有条件重新搜索
+     */
+    fun addConditionFromInput() {
+        val st = searchState.value
+        val value = st.input.trim()
+        if (value.isEmpty()) {
+            if (st.conditions.isNotEmpty()) launchSearch(st.conditions)
+            return
+        }
+        val cond = SearchCondition(st.field, value)
+        val newConditions = if (cond in st.conditions) st.conditions else st.conditions + cond
+        searchState.update { it.copy(input = "", conditions = newConditions) }
+        launchSearch(newConditions)
+    }
+
+    fun removeCondition(cond: SearchCondition) {
+        val newConditions = searchState.value.conditions - cond
+        if (newConditions.isEmpty()) {
+            searchJob?.cancel()
+            searchState.update {
+                it.copy(
+                    conditions = emptyList(),
+                    loading = false,
+                    loadingMore = false,
+                    poems = emptyList(),
+                    total = 0,
+                    highlightTerms = emptyList(),
+                    authorHits = emptyList(),
+                    searched = false,
+                    error = null,
+                )
+            }
+        } else {
+            searchState.update { it.copy(conditions = newConditions) }
+            launchSearch(newConditions)
+        }
+    }
+
+    /** 系统返回键: 删除最近添加的一个搜索条件; 没有条件时返回 false */
+    fun removeLastCondition(): Boolean {
+        val last = searchState.value.conditions.lastOrNull() ?: return false
+        removeCondition(last)
+        return true
+    }
+
+    fun clearConditions() {
+        searchJob?.cancel()
+        searchState.update {
+            it.copy(
+                input = "",
+                conditions = emptyList(),
+                loading = false,
+                loadingMore = false,
+                poems = emptyList(),
+                total = 0,
+                highlightTerms = emptyList(),
+                authorHits = emptyList(),
+                searched = false,
+                error = null,
+            )
+        }
+    }
+
+    /** 点击「关键词」词条: 直接添加一个关键词条件胶囊并搜索 */
+    fun selectKeyword(term: String) = addPresetCondition(SearchCondition(SearchField.KEYWORD, term))
+
+    /** 点击首页「作者」词条: 直接添加一个作者条件胶囊并搜索 */
+    fun selectAuthor(name: String) = addPresetCondition(SearchCondition(SearchField.AUTHOR, name))
+
+    /** 点击首页「词牌」词条: 直接添加一个词牌条件胶囊并搜索 */
+    fun selectCipai(name: String) = addPresetCondition(SearchCondition(SearchField.CIPAI, name))
+
+    /** 点击首页「朝代」词条: 直接添加一个朝代条件胶囊并搜索 */
+    fun selectDynasty(name: String) = addPresetCondition(SearchCondition(SearchField.DYNASTY, name))
+
+    private fun addPresetCondition(cond: SearchCondition) {
+        val st = searchState.value
+        val newConditions = if (cond in st.conditions) st.conditions else st.conditions + cond
+        searchState.update { it.copy(input = "", conditions = newConditions) }
+        launchSearch(newConditions)
+    }
+
+    private fun launchSearch(conditions: List<SearchCondition>) {
+        searchJob?.cancel()
+        searchState.update {
+            it.copy(
+                conditions = conditions,
+                loading = true,
+                loadingMore = false,
+                poems = emptyList(),
+                total = 0,
+                authorHits = emptyList(),
+                highlightTerms = emptyList(),
+                searched = true,
+                error = null,
+            )
+        }
+        searchJob = viewModelScope.launch { runSearch(conditions) }
+    }
+
+    private suspend fun runSearch(conditions: List<SearchCondition>) {
+        try {
+            val outcome = repo.search(conditions, SEARCH_PAGE_SIZE, 0)
+            val authorHits = if (conditions.none { it.field == SearchField.AUTHOR }) {
+                conditions
+                    .filter { it.field == SearchField.KEYWORD || it.field == SearchField.TITLE }
+                    .flatMap { repo.searchAuthors(it.value, 3) }
+                    .distinctBy { it.id }
+                    .take(AUTHOR_HIT_LIMIT)
+            } else {
+                emptyList()
+            }
+            if (searchState.value.conditions != conditions) return
+            searchState.update {
+                it.copy(
+                    loading = false,
+                    highlightTerms = outcome.terms,
+                    poems = outcome.poems,
+                    total = outcome.total,
+                    authorHits = authorHits,
+                    searched = true,
+                    usedFts = outcome.usedFts,
+                    likeFallback = outcome.likeFallback,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            if (searchState.value.conditions == conditions) {
+                searchState.update {
+                    it.copy(loading = false, searched = true, error = t.message ?: "搜索失败")
+                }
+            }
+        }
+    }
+
+    fun loadMoreSearch() {
+        val st = searchState.value
+        if (st.loading || st.loadingMore || st.conditions.isEmpty()) return
+        if (st.poems.isEmpty() || st.poems.size >= st.total) return
+        val conditions = st.conditions
+        val offset = st.poems.size
+        viewModelScope.launch {
+            searchState.update { if (it.conditions == conditions) it.copy(loadingMore = true) else it }
+            try {
+                val outcome = repo.search(conditions, SEARCH_PAGE_SIZE, offset)
+                searchState.update { cur ->
+                    if (cur.conditions != conditions) cur.copy(loadingMore = false)
+                    else cur.copy(poems = cur.poems + outcome.poems, loadingMore = false)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                searchState.update { if (it.conditions == conditions) it.copy(loadingMore = false) else it }
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "PoetryInit"
+        const val SEARCH_PAGE_SIZE = 20
+        const val AUTHOR_HIT_LIMIT = 5
+    }
+}
