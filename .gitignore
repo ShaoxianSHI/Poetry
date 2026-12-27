@@ -11,3 +11,7 @@ tools/.venv/
 tools/out/
 *.hprof
 .DS_Store
+
+# 超大数据集不纳入 git (可用 dataset/xiuze/download.sh 重新下载)
+dataset/xiuze/*.csv
+app/src/main/assets/poetry.db.br

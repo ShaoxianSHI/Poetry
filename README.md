@@ -1,6 +1,6 @@
 # Poetry
 
-原生 Android 诗词阅读/检索应用（Kotlin + Jetpack Compose），内置 369,724 首简体中文诗词曲赋的离线 SQLite 数据库（含毛泽东诗词 126 首）。
+原生 Android 诗词阅读/检索应用（Kotlin + Jetpack Compose），内置 1,103,278 首简体中文诗词曲赋的离线 SQLite 数据库（先秦至清 + 现代毛泽东诗词 126 首）。
 
 ## 技术栈
 
@@ -13,14 +13,16 @@
 ## 项目结构
 
 ```
-dataset/                 原始数据（open-chinese/poetry-collection@9005ef8 的 volumes/，未改动）
+dataset/                 原始数据
+  volumes/               open-chinese/poetry-collection@9005ef8 的 volumes/（未改动）
+  xiuze/                 xiu-ze/Poetry 先秦至清 CSV（约 229 MiB，不入 git；用 download.sh 重新下载）
 tools/
-  build_db.py            离线数据构建脚本（OpenCC 繁转简 → 规范化 → FTS5 bigram → 补缺/简介/平仄/异文 → brotli）
+  build_db.py            离线数据构建脚本（OpenCC 繁转简 → 规范化 → FTS5 bigram → xiu-ze 去重补充 → 补缺/简介/平仄/异文 → brotli）
   requirements.txt       Python 依赖（opencc-python-reimplemented, brotli）
   data/                  第三方预处理产物（chinese-poetry 的作者简介/补缺/平仄/异文 + 毛泽东诗词，说明见 data/README.md）
-  out/poetry.db          生成的未压缩数据库（gitignore，约 172 MiB）
+  out/poetry.db          生成的未压缩数据库（gitignore）
 app/src/main/
-  assets/poetry.db.br    压缩后的预置数据库（约 84.6 MiB）
+  assets/poetry.db.br    压缩后的预置数据库（约 260 MiB，gitignore，构建生成）
   assets/poetry.db.meta  version / size / sha256 / records
   java/com/poetry/app/
     PoetryApplication.kt, MainActivity.kt, MainViewModel.kt
@@ -31,7 +33,7 @@ app/src/main/
 
 ## 数据库
 
-预置库由 `tools/build_db.py` 生成，App 只读访问；首次启动解压到 `databases/poetry.db`（约 10 秒），之后直接使用。
+预置库由 `tools/build_db.py` 生成，App 只读访问；首次启动解压到 `databases/poetry.db`（约 30 秒），之后直接使用。
 
 ### 表结构
 
@@ -75,30 +77,40 @@ CREATE VIRTUAL TABLE poem_fts USING fts5(
 | :--- | :--- | :--- |
 | 补缺 | +1 首 | 逐条比对 389,340 条后唯一确认的真缺条目：杜牧《清明》（来源《水墨唐诗》） |
 | 毛泽东诗词 | +126 首 | 来自 `Sam-byte1/jinzhao-android@6eb0f0ee`（MIT），含 122 首 + 4 首存疑（出处标记「毛泽东诗词（存疑）」），朝代「现代」，出处含诗体/创作时间 |
-| 作者简介 | 11,948 / 13,414 位（含手工补充的毛泽东简介） | 全唐诗/全宋诗作者小传 + 全宋词词人简介，按作者朝代消歧，OpenCC 转简 |
+| 作者简介 | 11,751 / 39,222 位（含手工补充的毛泽东简介） | 全唐诗/全宋诗作者小传 + 全宋词词人简介，按作者朝代消歧，OpenCC 转简 |
 | 平仄 | 260,444 首 | 全唐诗/全宋诗逐字平仄，按正文行对齐；原始 JSON 104 MiB → 打包 4.9 MiB（入库 6.7 MiB） |
-| 词牌 | 21,474 首 / 1,471 个词牌 | 全宋词/花间集/南唐/宋词三百首按正文比对，纳兰性德、毛泽东词按词牌名单与词条类别匹配；正文存于 `poems.cipai` |
+| 词牌 | 80,636 首 / 1,471 个词牌 | 21,474 首来自全宋词/花间集/南唐/宋词三百首正文比对、纳兰性德、毛泽东词；59,162 首来自 xiu-ze「体裁=词」标题首段匹配已有词牌名单；正文存于 `poems.cipai` |
 | 异文 | 46,246 首 / 46,357 组 | 与全唐诗、全宋诗、全宋词、御定全唐詩、元曲、花间集、南唐二主词、纳兰性德、曹操诗集、唐诗三百首、宋词三百首、诗经、楚辞逐字比对，只存差异字 |
 
 > 与 chinese-poetry 正文重合度：87.8% 文本完全一致，其余主要是异体字/异文/断句差异；人工核验后真正缺失仅《清明》1 首。
+
+### xiu-ze/Poetry 补充语料
+
+数据来源：`xiu-ze/Poetry`（Chinese-Poetry-Corpus，commit `d6e78060`），原始 CSV 位于 `dataset/xiuze/`（约 229 MiB，**不入 git**，可用 `dataset/xiuze/download.sh` 重新下载），说明见 `dataset/xiuze/README.md`。
+
+- 读取先秦至清 20 个 CSV 共 952,796 条；OpenCC 转简、清理站点残留（`评注（点击查看或隐藏评注）`、`诗经名物图解：…`、分章标记、URL 编码残留），缺字 `�`/`■` 统一为 `□`，正文按句末标点分行。
+- 按去标点后的正文指纹与现有库去重：追加 **733,554 首**（重复 219,239 首）。
+- 按朝代追加：明 294,279、清 246,567、宋 89,673、元 68,856、唐 16,699、金 8,312、南北朝 4,678、魏晋 2,379、隋 939、汉 741、先秦 397、辽 25、秦 9。
+- 朝代统一时间顺序（15 个）：先秦、秦、汉、魏晋、南北朝、隋、唐、五代、宋、辽、金、元、明、清、现代；原库「周」并入先秦、「晋」并入魏晋、原无朝代的 460 首花间集/南唐词记为五代。
+- 新增作者约 2.6 万位（无简介）；新增篇目无平仄/异文数据。
 
 ### 数据与体积
 
 | 项 | 数值 |
 | :--- | :--- |
-| 记录数 | 369,724（370 卷 369,597 + 补缺 1 + 毛泽东诗词 126） |
-| 作者 / 朝代 / 出处 | 13,414 / 8（新增「现代」）/ 1,093 |
-| 预置库未压缩 | 176.2 MiB（184,803,328 字节）：poems 95.8、FTS 48.5、标题索引 12.4、平仄 6.7、作者 3.1、作者索引 3.9、异文 1.4 |
-| `poetry.db.br`（assets） | 85.1 MiB（89,253,310 字节，brotli -q 11） |
-| 首次启动解压后装机占用 | 约 172 MiB |
-| debug APK | 约 123.2 MiB（129,174,942 字节，含 assets、未 minify） |
+| 记录数 | 1,103,278（370 卷 369,597 + 补缺 1 + 毛泽东诗词 126 + xiu-ze 733,554） |
+| 作者 / 朝代 / 出处 | 39,222 / 15 / 1,093 |
+| 预置库未压缩 | 518.5 MiB（543,682,560 字节）：poems 303.8、FTS 141.2、标题索引 37.9、作者索引 11.7、词牌索引 10.2、平仄 6.7、作者 3.6、异文 1.4 |
+| `poetry.db.br`（assets，不入 git） | 260.6 MiB（273,267,233 字节，brotli -q 11） |
+| 首次启动解压后装机占用 | 约 518.5 MiB |
+| debug APK | 约 299.5 MiB（314,031,818 字节，含 assets、未 minify） |
 
 构建脚本自带校验：记录数一致、`PRAGMA integrity_check`、FTS5 integrity-check、FTS 与 LIKE 全量对拍（明月/春风/相思/静夜思/复照青苔/多词/三字词）、残留繁体检查。
 
 ## 功能
 
 - **搜索**（结构化条件胶囊）：输入框最左侧下拉选择搜索对象（关键词 / 标题 / 作者 / 词牌 / 朝代），输入内容后点右侧放大镜（或输入法回车）生成一个条件胶囊并立即搜索；多个胶囊条件 AND 组合（如 `词牌：浣溪沙` + `朝代：宋`）；点胶囊或「清除条件」可移除。关键词条件走 FTS5 bigram，标题/作者走 LIKE 短语匹配，词牌精确匹配，朝代按名称匹配，单字关键词回退 LIKE 全表扫描；关键词高亮（标题、摘要、详情正文）。
-- **首页快捷入口**（点击均直接添加对应条件胶囊并搜索）：「关键词」为数据库中实际最高频的名词/意象词：春风、明月、白云、故人、东风、秋风、梅花、青山；「作者」为李白、杜甫、苏轼、白居易；「词牌」为词作数量最多的浣溪沙、水调歌头、菩萨蛮、鹧鸪天；「朝代」按时间先后排列为周、汉、晋、唐、宋、元、清、现代（紧凑无数量）。
+- **首页快捷入口**（点击均直接添加对应条件胶囊并搜索）：「关键词」为数据库中实际最高频的名词/意象词：春风、明月、白云、故人、东风、秋风、梅花、青山；「作者」为李白、杜甫、苏轼、白居易；「词牌」为词作数量最多的浣溪沙、菩萨蛮、满江红、鹧鸪天；「朝代」按时间先后排列为先秦、秦、汉、魏晋、南北朝、隋、唐、五代、宋、辽、金、元、明、清、现代（紧凑无数量）。
 - **作者**：按作品数排序的作者列表（分页加载）→ 作者详情（作者简介 + 作品列表）。
 - **详情**：标题、朝代、作者、正文（衬线字体，可选中复制）、出处；**平仄**开关（逐行显示平仄）；**异文**入口（有版本差异时显示，弹窗对照本库与各版本用字差异并高亮）。
 - **随便读一首**：随机进入一首诗词。
@@ -106,10 +118,11 @@ CREATE VIRTUAL TABLE poem_fts USING fts5(
 ## 开发
 
 ```bash
-# 1) 构建数据库（需要 dataset/volumes/*.json 与 tools/data/*）
+# 1) 构建数据库（需要 dataset/volumes/*.json、dataset/xiuze/*.csv 与 tools/data/*）
 python3 -m venv tools/.venv
 tools/.venv/bin/pip install -r tools/requirements.txt
-tools/.venv/bin/python tools/build_db.py        # 约 4.8 分钟（brotli -q 11 占大部分）
+sh dataset/xiuze/download.sh                     # 下载 xiu-ze 先秦至清 CSV（约 229 MiB）
+tools/.venv/bin/python tools/build_db.py        # 约 15 分钟（brotli -q 11 占大部分）
 
 # 2) 构建 APK
 export ANDROID_HOME="$HOME/Library/Android/sdk"
@@ -124,6 +137,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - 主数据集：[open-chinese/poetry-collection](https://github.com/open-chinese/poetry-collection)（MIT License），commit `9005ef8`
 - 增强数据：[chinese-poetry/chinese-poetry](https://github.com/chinese-poetry/chinese-poetry)（MIT License），commit `b8594f81`
 - 毛泽东诗词：[Sam-byte1/jinzhao-android](https://github.com/Sam-byte1/jinzhao-android)（MIT License），commit `6eb0f0ee`，`assets/data/poems.json`
+- 补充语料：[xiu-ze/Poetry](https://github.com/xiu-ze/Poetry)（Chinese-Poetry-Corpus），commit `d6e78060`，README 说明「收集自互联网」，仓库未声明 license
 - 繁简转换：[OpenCC](https://github.com/BYVoid/OpenCC) `t2s`
+
+> 大文件不入 git：`dataset/xiuze/*.csv`（229 MiB 原始语料）与 `app/src/main/assets/poetry.db.br`（261 MiB 生成库）均在 `.gitignore` 中，按「开发」步骤可重新下载/构建。
 
 已知源数据问题：存在内容重复条目、少量拉丁字母/占位符（□、○）等录入噪声、14 条空标题、部分 `collection_info` 缺失；异文/平仄来自 chinese-poetry 的不同整理版本与自动标注，仅供阅读参考。

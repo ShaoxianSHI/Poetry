@@ -441,7 +441,7 @@ private fun SearchLanding(
         }
         Spacer(Modifier.height(24.dp))
         Text(
-            "共收录 369,724 首诗词曲赋，支持按标题、作者、诗句关键词检索。",
+            "共收录 1,103,278 首诗词曲赋，支持按标题、作者、诗句关键词检索。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

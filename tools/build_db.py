@@ -13,6 +13,7 @@
   tools/.venv/bin/python tools/build_db.py [--input dataset/volumes] [--out tools/out/poetry.db]
 """
 import argparse
+import csv
 import glob
 import hashlib
 import json
@@ -44,7 +45,25 @@ SUPPLEMENT_FILES = [
 PINGZE_FILE = DATA_DIR / "cp_pingze.bin"
 VARIANTS_FILE = DATA_DIR / "cp_variants.json"
 CIPAI_FILE = DATA_DIR / "cipai_map.json"
-DB_VERSION = 4
+# xiu-ze/Poetry (Chinese-Poetry-Corpus) 补充语料: 先秦至清 (不含近现代/当代)
+XIUZE_DIR = ROOT / "dataset" / "xiuze"
+XIUZE_COMMIT = "d6e780604e63900aca86c18b27c5c15627578401"
+XIUZE_FILES = [
+    "01_xianqin.csv", "02_qin.csv", "03_han.csv", "04_weijin.csv",
+    "05_nanbeichao.csv", "06_sui.csv", "07_tang.csv",
+    "08_song_1.csv", "08_song_2.csv", "08_song_3.csv",
+    "09_liao.csv", "10_jin.csv", "11_yuan.csv",
+    "12_ming_1.csv", "12_ming_2.csv", "12_ming_3.csv", "12_ming_4.csv",
+    "13_qing_1.csv", "13_qing_2.csv", "13_qing_3.csv",
+]
+# 统一朝代时间顺序 (同时作为 dynasties.id 顺序, 首页按 id 排序展示)
+DYNASTY_ORDER = [
+    "先秦", "秦", "汉", "魏晋", "南北朝", "隋", "唐", "五代",
+    "宋", "辽", "金", "元", "明", "清", "现代",
+]
+# 原库朝代名 -> 统一朝代名
+DYNASTY_RENAME = {"周": "先秦", "晋": "魏晋"}
+DB_VERSION = 5
 EXPECTED_RECORDS = 369597
 
 # cp_variants.json 里的来源编码 -> 展示名
@@ -113,6 +132,57 @@ def normalize_content(c: str) -> str:
 
 def clean_field(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
+
+
+def content_digest(content: str) -> bytes:
+    """去标点/空白/大小写后的正文指纹 (用于跨数据源去重; 不依赖标点差异)。"""
+    key = "".join(ch for ch in content.lower() if is_token_char(ch))
+    if not key:
+        return b""
+    return hashlib.blake2b(key.encode("utf-8"), digest_size=12).digest()
+
+
+def clean_xiuze_content(content: str) -> str:
+    """去掉 xiu-ze CSV 正文里夹带的站点/排版残留。"""
+    content = content.replace("评注（点击查看或隐藏评注）", "")
+    content = re.sub(r"诗经名物图解：[^。！？\n]*", "", content)
+    content = re.sub(r"（[一二三四五六七八九十百零〇]+章）", "", content)
+    # 站点图片名 / URL 编码残留 (如 "JJ1-020%20%E6%AF%9B..." / "JieJu")
+    content = re.sub(r"(?:[A-Za-z0-9_-]|%[0-9A-Fa-f]{2}){4,}", "", content)
+    # 缺字占位符统一为 □
+    content = content.replace("\ufffd", "□").replace("■", "□")
+    return content.strip()
+
+
+def split_sentence_lines(content: str) -> str:
+    """把整段正文按句末标点 (。！？) 分行, 与原库的行式排版一致。"""
+    content = normalize_content(content)
+    if "\n" in content:
+        return content
+    parts = re.split(r"(?<=[。！？])", content)
+    lines: list[str] = []
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        # 句末右引号/右括号归到上一句
+        m = re.match(r"^([”’」』）)\]】》]+)(.*)$", p)
+        if m and lines:
+            lines[-1] += m.group(1)
+            p = m.group(2).strip()
+            if not p:
+                continue
+        lines.append(p)
+    return "\n".join(lines)
+
+
+def extract_cipai_from_title(title: str):
+    """xiu-ze 词条标题格式为 '词牌 题目' / '词牌' / '词牌 其X 题目'。"""
+    m = re.match(r"^([\u4e00-\u9fff]{2,6})(?:$|[\s·・])", title)
+    if not m:
+        return None
+    name = m.group(1)
+    return None if name == "失调名" else name
 
 
 # ----------------------------------------------------------------------------
@@ -234,13 +304,14 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     con.execute("PRAGMA cache_size = -512000")
     con.executescript(SCHEMA_SQL)
 
-    dynasties: dict[str, int] = {}
+    dynasties: dict[str, int] = {name: i + 1 for i, name in enumerate(DYNASTY_ORDER)}
     dynasty_counts: Counter = Counter()
     authors: dict[str, int] = {}
     author_counts: Counter = Counter()
     author_dynasty: dict[int, Counter] = defaultdict(Counter)
     collections: dict[tuple, int] = {}
     coll_cache: dict[str, tuple] = {}
+    seen_digests: set[bytes] = set()   # 已入库正文指纹, 用于去重/补充
 
     pid = 0
     uuid_to_pid: dict[str, int] = {}
@@ -283,7 +354,9 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
             author_counts[aid] += 1
 
             dyn_raw = r.get("dynasty")
-            dyn_name = clean_field(cc.convert(dyn_raw)) if dyn_raw else None
+            # 原库中 460 首无朝代的花间集/南唐词记为五代; 周/晋 并入先秦/魏晋
+            dyn_name = clean_field(cc.convert(dyn_raw)) if dyn_raw else "五代"
+            dyn_name = DYNASTY_RENAME.get(dyn_name, dyn_name)
             did = None
             if dyn_name:
                 did = dynasties.get(dyn_name)
@@ -321,6 +394,9 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
             poem_rows.append((pid, ub, title, aid, did, cid, content))
             fts_rows.append((pid, bigrams(title), bigrams(content)))
             uuid_to_pid[ub.hex()] = pid
+            dg = content_digest(content)
+            if dg:
+                seen_digests.add(dg)
 
             all_out_chars.update(title)
             all_out_chars.update(content)
@@ -350,6 +426,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 authors[author] = aid
             author_counts[aid] += 1
             dyn_name = clean_field(cc.convert(s.get("dynasty") or "")) or None
+            dyn_name = DYNASTY_RENAME.get(dyn_name, dyn_name) if dyn_name else None
             did = None
             if dyn_name:
                 did = dynasties.get(dyn_name)
@@ -372,10 +449,112 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
             con.execute(insert_poem, (pid, ub, title, aid, did, cid, content))
             con.execute(insert_fts, (pid, bigrams(title), bigrams(content)))
             uuid_to_pid[ub.hex()] = pid
+            dg = content_digest(content)
+            if dg:
+                seen_digests.add(dg)
             all_out_chars.update(title)
             all_out_chars.update(content)
         con.commit()
         print(f"  supplement {supp_file.name}: cumulative +{supplement_records} poems", flush=True)
+
+    # ---- 补充 xiu-ze/Poetry (Chinese-Poetry-Corpus) 先秦至清: 仅追加现有库没有的篇目 ----
+    xiuze_total = 0
+    xiuze_added = 0
+    xiuze_dup_existing = 0
+    xiuze_dup_self = 0
+    xiuze_skipped = 0
+    xiuze_cipai = 0
+    xiuze_by_dyn: Counter = Counter()
+    xiuze_cipai_added: Counter = Counter()
+    if XIUZE_DIR.is_dir():
+        print("  loading xiu-ze dataset ...", flush=True)
+        known_cipai = set()
+        if CIPAI_FILE.exists():
+            known_cipai = set(json.loads(CIPAI_FILE.read_text(encoding="utf-8")).get("poems", {}).values())
+        insert_poem_xz = (
+            "INSERT INTO poems(id, uuid, title, author_id, dynasty_id, collection_id, content, cipai) "
+            "VALUES (?,?,?,?,?,?,?,?)"
+        )
+        xiuze_seen: set[bytes] = set()
+        batch_poem = []
+        batch_fts = []
+        for fn in XIUZE_FILES:
+            path = XIUZE_DIR / fn
+            if not path.exists():
+                print(f"    WARNING missing {fn}", flush=True)
+                continue
+            with open(path, encoding="utf-8-sig", newline="") as fh:
+                rd = csv.reader(fh)
+                header = next(rd, None)
+                for row in rd:
+                    if len(row) != 5:
+                        xiuze_skipped += 1
+                        continue
+                    xiuze_total += 1
+                    title = normalize_title(cc.convert(row[0].strip()))
+                    dyn_name = clean_field(cc.convert(row[1].strip()))
+                    dyn_name = DYNASTY_RENAME.get(dyn_name, dyn_name)
+                    author = clean_field(cc.convert(row[2].strip()))
+                    genre = row[3].strip()
+                    content = clean_xiuze_content(cc.convert(row[4].strip()))
+                    dg = content_digest(content)
+                    if not title or not author or not dg:
+                        xiuze_skipped += 1
+                        continue
+                    if dg in seen_digests:
+                        xiuze_dup_existing += 1
+                        continue
+                    if dg in xiuze_seen:
+                        xiuze_dup_self += 1
+                        continue
+                    xiuze_seen.add(dg)
+                    seen_digests.add(dg)
+                    content = normalize_content(split_sentence_lines(content))
+
+                    did = dynasties.get(dyn_name)
+                    if did is None:
+                        did = len(dynasties) + 1
+                        dynasties[dyn_name] = did
+                    dynasty_counts[did] += 1
+                    xiuze_by_dyn[dyn_name] += 1
+
+                    aid = authors.get(author)
+                    if aid is None:
+                        aid = len(authors) + 1
+                        authors[author] = aid
+                    author_counts[aid] += 1
+                    author_dynasty[aid][did] += 1
+
+                    cipai = None
+                    if genre == "词":
+                        cp = extract_cipai_from_title(title)
+                        if cp and cp in known_cipai:
+                            cipai = cp
+                            xiuze_cipai += 1
+                            xiuze_cipai_added[cp] += 1
+
+                    pid += 1
+                    ub = hashlib.blake2b(
+                        f"xiuze|{title}|{author}|{content}".encode("utf-8"), digest_size=16
+                    ).digest()
+                    batch_poem.append((pid, ub, title, aid, did, None, content, cipai))
+                    batch_fts.append((pid, bigrams(title), bigrams(content)))
+                    all_out_chars.update(title)
+                    all_out_chars.update(content)
+                    xiuze_added += 1
+                    if len(batch_poem) >= 20000:
+                        con.executemany(insert_poem_xz, batch_poem)
+                        con.executemany(insert_fts, batch_fts)
+                        batch_poem.clear()
+                        batch_fts.clear()
+        if batch_poem:
+            con.executemany(insert_poem_xz, batch_poem)
+            con.executemany(insert_fts, batch_fts)
+        con.commit()
+        print(f"  xiu-ze: total {xiuze_total}, added {xiuze_added}, dup-existing {xiuze_dup_existing}, "
+              f"dup-self {xiuze_dup_self}, skipped {xiuze_skipped}, cipai {xiuze_cipai} "
+              f"({len(xiuze_cipai_added)} kinds)", flush=True)
+        print(f"  xiu-ze added by dynasty: {dict(xiuze_by_dyn.most_common())}", flush=True)
 
     con.executemany(
         "INSERT INTO dynasties(id, name, poem_count) VALUES (?,?,?)",
@@ -513,7 +692,9 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
         "records": str(pid),
         "supplement": str(supplement_records),
         "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source": "open-chinese/poetry-collection@9005ef8 volumes/ + chinese-poetry/chinese-poetry@b8594f81 + Sam-byte1/jinzhao-android@6eb0f0ee (毛泽东诗词)",
+        "source": "open-chinese/poetry-collection@9005ef8 volumes/ + chinese-poetry/chinese-poetry@b8594f81 + Sam-byte1/jinzhao-android@6eb0f0ee (毛泽东诗词) + xiu-ze/Poetry@" + XIUZE_COMMIT[:8] + " (先秦至清)",
+        "xiuze_commit": XIUZE_COMMIT,
+        "xiuze_added": str(xiuze_added),
         "converter": "OpenCC t2s",
     }
     con.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)", list(meta.items()))
@@ -532,15 +713,18 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
         "variants": con.execute("SELECT count(*) FROM poem_variants").fetchone()[0],
         "cipai_poems": con.execute("SELECT count(*) FROM poems WHERE cipai IS NOT NULL").fetchone()[0],
         "cipai_kinds": con.execute("SELECT count(*) FROM cipai_stats").fetchone()[0],
+        "xiuze_added": xiuze_added,
     }
     print("  counts:", counts)
+    print("  dynasties:", con.execute("SELECT id, name, poem_count FROM dynasties ORDER BY id").fetchall())
     print("  top cipai:", con.execute("SELECT name, poem_count FROM cipai_stats ORDER BY poem_count DESC, name ASC LIMIT 8").fetchall())
-    assert counts["poems"] == raw_records + supplement_records, "poems count mismatch"
+    assert counts["poems"] == raw_records + supplement_records + xiuze_added, "poems count mismatch"
     assert counts["pingze"] == pingze_count and counts["variants"] == variants_count
     print("  补缺 (杜牧《清明》等):", con.execute(
         "SELECT p.title, a.name, d.name, c.collection, p.content FROM poems p "
         "JOIN authors a ON a.id=p.author_id LEFT JOIN dynasties d ON d.id=p.dynasty_id "
-        "LEFT JOIN collections c ON c.id=p.collection_id WHERE p.id > ?", (raw_records,)).fetchall())
+        "LEFT JOIN collections c ON c.id=p.collection_id WHERE p.id > ? AND p.id <= ?",
+        (raw_records, raw_records + supplement_records)).fetchall())
     print("  平仄样例:", con.execute("SELECT poem_id, hex(data) FROM poem_pingze LIMIT 1").fetchone())
     print("  异文样例:", con.execute("SELECT poem_id, data FROM poem_variants LIMIT 2").fetchall())
     print("  简介样例:", con.execute("SELECT name, substr(bio,1,50) FROM authors WHERE bio IS NOT NULL AND name='苏轼'").fetchone())
