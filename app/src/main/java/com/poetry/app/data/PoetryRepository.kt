@@ -256,7 +256,8 @@ class PoetryRepository(private val database: PoetryDatabase) {
     }
 
     suspend fun listDynasties(): List<DynastyItem> = database.query { conn ->
-        conn.prepare("SELECT id, name, poem_count FROM dynasties ORDER BY poem_count DESC, id ASC").use { st ->
+        // 按时间(历史朝代先后: 周 汉 晋 唐 宋 元 清 现代)排序
+        conn.prepare("SELECT id, name, poem_count FROM dynasties ORDER BY id ASC").use { st ->
             val out = ArrayList<DynastyItem>()
             while (st.step()) out.add(DynastyItem(st.getLong(0), st.getText(1), st.getLong(2).toInt()))
             out
