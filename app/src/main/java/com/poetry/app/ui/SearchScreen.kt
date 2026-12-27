@@ -387,9 +387,10 @@ private fun SearchLanding(
         if (cipaiList.isNotEmpty()) {
             Text("词牌", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(6.dp))
-            // 与关键词/作者一致的 SuggestionChip; 间距收到 4dp 让 4 个词牌排成一行, 不换行不截断
+            // 与关键词/作者一致的 SuggestionChip; 自然宽度, 两端对齐铺满一行, 不换行不截断
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 cipaiList.take(4).forEach { c ->
@@ -411,15 +412,28 @@ private fun SearchLanding(
 
         Text("朝代", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(6.dp))
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(0.dp),
-        ) {
-            dynasties.forEach { d ->
-                AssistChip(
-                    onClick = { onDynastyClick(d) },
-                    label = { Text(d.name) },
-                )
+        // 四列等宽网格, 与关键词/作者一致 (两端对齐)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            dynasties.chunked(4).forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    rowItems.forEach { d ->
+                        SuggestionChip(
+                            onClick = { onDynastyClick(d) },
+                            modifier = Modifier.weight(1f),
+                            label = {
+                                Text(
+                                    d.name,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    textAlign = TextAlign.Center,
+                                )
+                            },
+                        )
+                    }
+                    // 最后一行不足 4 个时按实际数量均分铺满, 保持每行左右两端对齐
+                }
             }
         }
         Spacer(Modifier.height(24.dp))
