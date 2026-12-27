@@ -387,27 +387,23 @@ private fun SearchLanding(
         if (cipaiList.isNotEmpty()) {
             Text("词牌", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(6.dp))
-            // 紧凑胶囊 + 自然宽度排成一行, 避免「水调歌头」等 4 字词牌被挤到换行/截断
+            // 与关键词/作者一致的 SuggestionChip; 间距收到 4dp 让 4 个词牌排成一行, 不换行不截断
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 cipaiList.take(4).forEach { c ->
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.clickable { onCipaiClick(c.name) },
-                    ) {
-                        Text(
-                            c.name,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontFamily = FontFamily.Serif,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
+                    SuggestionChip(
+                        onClick = { onCipaiClick(c.name) },
+                        label = {
+                            Text(
+                                c.name,
+                                fontFamily = FontFamily.Serif,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        },
+                    )
                 }
             }
             Spacer(Modifier.height(20.dp))
