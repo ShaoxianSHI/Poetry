@@ -432,7 +432,10 @@ private fun SearchLanding(
                             },
                         )
                     }
-                    // 最后一行不足 4 个时按实际数量均分铺满, 保持每行左右两端对齐
+                    // 末行不足 4 个时保持与上方相同的列宽 (留空列)
+                    repeat(4 - rowItems.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
                 }
             }
         }
