@@ -13,18 +13,18 @@
 ## 项目结构
 
 ```
-dataset/                 原始数据
+dataset/                 原始数据（均不入 git，获取方式见「开发」/「数据来源」）
   volumes/               open-chinese/poetry-collection@9005ef8 的 volumes/（未改动）
-  xiuze/                 xiu-ze/Poetry 先秦至清 CSV（约 229 MiB，不入 git；用 download.sh 重新下载）
+  xiuze/                 xiu-ze/Poetry 先秦至清 CSV（约 229 MiB；用 download.sh 重新下载）
 tools/
   build_db.py            离线数据构建脚本（OpenCC 繁转简 → 标点整理 → 体裁分类/结构校验 → FTS5 bigram → xiu-ze 去重补充 → 补缺/简介/平仄/异文 → brotli）
   poem_rules.py          诗词体裁分类、结构校验规则与标点规范化（五绝/七律/排律/词牌/乐府/残篇等）
   validate_db.py         校验结果汇总与逐首对拍脚本（--check 与 poem_validation 表对拍）
   requirements.txt       Python 依赖（opencc-python-reimplemented, brotli）
-  data/                  第三方预处理产物（chinese-poetry 的作者简介/补缺/平仄/异文/纳兰段落 + 毛泽东诗词，说明见 data/README.md）
+  data/                  第三方预处理产物（chinese-poetry 的作者简介/补缺/平仄/异文/纳兰段落 + 毛泽东诗词，*.json/*.bin 不入 git，说明见 data/README.md）
   out/poetry.db          生成的未压缩数据库（gitignore）
 app/src/main/
-  assets/poetry.db.br    压缩后的预置数据库（约 260 MiB，gitignore，构建生成）
+  assets/poetry.db.br    压缩后的预置数据库（约 263 MiB，gitignore，构建生成）
   assets/poetry.db.meta  version / size / sha256 / records
   java/com/poetry/app/
     PoetryApplication.kt, MainActivity.kt, MainViewModel.kt
@@ -153,10 +153,15 @@ CREATE VIRTUAL TABLE poem_fts USING fts5(
 ## 开发
 
 ```bash
+# 0) 准备不入库的源数据（本地已有可跳过）
+#    a. open-chinese/poetry-collection@9005ef8 的 volumes/ → dataset/volumes/
+#    b. xiu-ze 先秦至清 CSV → dataset/xiuze/（脚本下载）
+sh dataset/xiuze/download.sh                     # 下载 xiu-ze 先秦至清 CSV（约 229 MiB）
+#    c. tools/data/*.json / *.bin：由 chinese-poetry@b8594f81 预处理生成，见 tools/data/README.md
+
 # 1) 构建数据库（需要 dataset/volumes/*.json、dataset/xiuze/*.csv 与 tools/data/*）
 python3 -m venv tools/.venv
 tools/.venv/bin/pip install -r tools/requirements.txt
-sh dataset/xiuze/download.sh                     # 下载 xiu-ze 先秦至清 CSV（约 229 MiB）
 tools/.venv/bin/python tools/build_db.py        # 约 17 分钟（含 xiu-ze 预扫描 + 分类校验 + brotli -q 11）
 
 # 2) 构建 APK
@@ -175,6 +180,6 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - 补充语料：[xiu-ze/Poetry](https://github.com/xiu-ze/Poetry)（Chinese-Poetry-Corpus），commit `d6e78060`，README 说明「收集自互联网」，仓库未声明 license
 - 繁简转换：[OpenCC](https://github.com/BYVoid/OpenCC) `t2s`
 
-> 大文件不入 git：`dataset/xiuze/*.csv`（229 MiB 原始语料）与 `app/src/main/assets/poetry.db.br`（261 MiB 生成库）均在 `.gitignore` 中，按「开发」步骤可重新下载/构建。
+> **仓库只保存代码、文档与下载/构建脚本**：诗词源数据与生成库均不入 git（体积大且与预置库内容重复）——`dataset/volumes/`（151.5 MiB）、`dataset/xiuze/*.csv`（229 MiB）、`tools/data/*.json|*.bin`（11.9 MiB）与 `app/src/main/assets/poetry.db.br`（263.4 MiB）都在 `.gitignore` 中，按「开发」步骤可在本地重新下载/构建。
 
 已知源数据问题：存在内容重复条目、少量拉丁字母/占位符（□、○）等录入噪声、14 条空标题、部分 `collection_info` 缺失；异文/平仄来自 chinese-poetry 的不同整理版本与自动标注，仅供阅读参考。

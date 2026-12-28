@@ -12,6 +12,10 @@ tools/out/
 *.hprof
 .DS_Store
 
-# 超大数据集不纳入 git (可用 dataset/xiuze/download.sh 重新下载)
+# 诗词源数据与生成库不入 git (体积大且与预置库内容重复; 获取/构建方式见 README)
+dataset/volumes/
 dataset/xiuze/*.csv
+tools/data/*.json
+tools/data/*.bin
 app/src/main/assets/poetry.db.br
+tools/out/poetry.db
