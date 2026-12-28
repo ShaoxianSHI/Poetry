@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -61,19 +62,32 @@ import kotlinx.coroutines.launch
 
 private const val LIST_PAGE_SIZE = 30
 
+/**
+ * 作者详情页状态：提升到页面外保存，进入诗词详情再返回时保留已加载列表、作者简介与滚动位置。
+ */
+class AuthorDetailState {
+    val poems = mutableStateListOf<PoemSummary>()
+    val listState = LazyListState()
+    var author by mutableStateOf<AuthorItem?>(null)
+    var loading by mutableStateOf(false)
+    var endReached by mutableStateOf(false)
+}
+
 @Composable
 fun AuthorDetailScreen(
     authorId: Long,
     name: String,
+    state: AuthorDetailState,
     onBack: () -> Unit,
     onOpenPoem: (Long) -> Unit,
 ) {
     val repo = rememberRepository()
-    var author by remember(authorId) { mutableStateOf<AuthorItem?>(null) }
     LaunchedEffect(authorId) {
-        author = repo.getAuthor(authorId)
+        if (state.author == null) {
+            state.author = repo.getAuthor(authorId)
+        }
     }
-    val a = author
+    val a = state.author
     if (a == null) {
         // 等作者信息(含简介)加载完再渲染列表: 避免简介异步插入到列表顶部时
         // LazyColumn 锚定原第一项(诗作)导致页面看起来不在最上面
@@ -86,6 +100,7 @@ fun AuthorDetailScreen(
     ).joinToString(" · ")
     PagedPoemScaffold(
         key = authorId,
+        state = state,
         title = name,
         subtitle = subtitle,
         onBack = onBack,
@@ -140,6 +155,7 @@ private fun AuthorLoadingScaffold(title: String, onBack: () -> Unit) {
 @Composable
 private fun PagedPoemScaffold(
     key: Any,
+    state: AuthorDetailState,
     title: String,
     subtitle: String,
     onBack: () -> Unit,
@@ -148,39 +164,37 @@ private fun PagedPoemScaffold(
     loadPage: suspend (Int, Int) -> List<PoemSummary>,
     onOpenPoem: (Long) -> Unit,
 ) {
-    val poems = remember { mutableStateListOf<PoemSummary>() }
-    var loading by remember { mutableStateOf(false) }
-    var endReached by remember { mutableStateOf(false) }
-    val listState = rememberLazyListState()
+    val poems = state.poems
+    val listState = state.listState
     val scope = rememberCoroutineScope()
 
     fun loadNext() {
-        if (loading || endReached) return
-        loading = true
+        if (state.loading || state.endReached) return
+        state.loading = true
         scope.launch {
             try {
                 val page = loadPage(LIST_PAGE_SIZE, poems.size)
                 if (page.isEmpty()) {
-                    endReached = true
+                    state.endReached = true
                 } else {
                     poems.addAll(page)
                     val t = total
-                    if (t != null && poems.size >= t) endReached = true
+                    if (t != null && poems.size >= t) state.endReached = true
                 }
             } catch (_: Throwable) {
-                endReached = true
+                state.endReached = true
             } finally {
-                loading = false
+                state.loading = false
             }
         }
     }
 
     LaunchedEffect(key) {
-        poems.clear()
-        endReached = false
-        loading = false
-        listState.scrollToItem(0)
-        loadNext()
+        // 从诗词详情返回时 state 已有数据与滚动位置，不再重置
+        if (state.poems.isEmpty() && !state.endReached) {
+            state.loading = false
+            loadNext()
+        }
     }
 
     val shouldLoadMore by remember {
@@ -190,7 +204,7 @@ private fun PagedPoemScaffold(
         }
     }
     LaunchedEffect(shouldLoadMore, poems.size) {
-        if (shouldLoadMore && !endReached) loadNext()
+        if (shouldLoadMore && !state.endReached) loadNext()
     }
 
     Scaffold(
@@ -265,7 +279,7 @@ private fun PagedPoemScaffold(
             items(poems, key = { it.id }) { poem ->
                 PoemListCard(poem, onClick = { onOpenPoem(poem.id) })
             }
-            if (loading || poems.isEmpty()) {
+            if (state.loading || poems.isEmpty()) {
                 item(key = "loading") {
                     Box(
                         Modifier
@@ -276,7 +290,7 @@ private fun PagedPoemScaffold(
                         CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                     }
                 }
-            } else if (endReached) {
+            } else if (state.endReached) {
                 item(key = "end") {
                     Text(
                         "— 已经到底了 —",

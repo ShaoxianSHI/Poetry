@@ -31,6 +31,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -126,9 +127,10 @@ private fun MainContent(vm: MainViewModel) {
     val stack by vm.backStack.collectAsStateWithLifecycle()
     val searchState by vm.searchState.collectAsStateWithLifecycle()
     val current = stack.lastOrNull()
-    // 提升到这里: 进入详情再返回时保留搜索结果 / 作者列表的滚动位置
+    // 提升到这里: 进入详情再返回时保留搜索结果 / 作者列表 / 作者详情列表的滚动位置
     val searchListState = rememberLazyListState()
     val authorsTabState = rememberAuthorsTabState()
+    val authorDetailStates = remember { mutableMapOf<Long, AuthorDetailState>() }
 
     BackHandler(enabled = stack.isNotEmpty()) { vm.pop() }
     // 搜索页有搜索条件时, 返回键先移除最近添加的条件, 而不是直接退出
@@ -172,6 +174,7 @@ private fun MainContent(vm: MainViewModel) {
             is Route.Author -> AuthorDetailScreen(
                 authorId = current.id,
                 name = current.name,
+                state = authorDetailStates.getOrPut(current.id) { AuthorDetailState() },
                 onBack = { vm.pop() },
                 onOpenPoem = { vm.openPoem(it) },
             )
