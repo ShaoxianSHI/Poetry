@@ -31,6 +31,8 @@ from pathlib import Path
 import brotli
 import opencc
 
+import poem_rules as PR
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INPUT = ROOT / "dataset" / "volumes"
 DEFAULT_OUT = ROOT / "tools" / "out" / "poetry.db"
@@ -45,6 +47,8 @@ SUPPLEMENT_FILES = [
 PINGZE_FILE = DATA_DIR / "cp_pingze.bin"
 VARIANTS_FILE = DATA_DIR / "cp_variants.json"
 CIPAI_FILE = DATA_DIR / "cipai_map.json"
+NALAN_FILE = DATA_DIR / "cp_nalan.json"            # chinese-poetry 纳兰词(按原段落补全标点)
+PUNCT_FIXES_FILE = DATA_DIR / "punct_fixes.json"   # 个别旧版缺标点篇目的手工校正(正文 token 指纹 -> 规范标点正文)
 # xiu-ze/Poetry (Chinese-Poetry-Corpus) 补充语料: 先秦至清 (不含近现代/当代)
 XIUZE_DIR = ROOT / "dataset" / "xiuze"
 XIUZE_COMMIT = "d6e780604e63900aca86c18b27c5c15627578401"
@@ -63,7 +67,7 @@ DYNASTY_ORDER = [
 ]
 # 原库朝代名 -> 统一朝代名
 DYNASTY_RENAME = {"周": "先秦", "晋": "魏晋"}
-DB_VERSION = 5
+DB_VERSION = 6
 EXPECTED_RECORDS = 369597
 
 # cp_variants.json 里的来源编码 -> 展示名
@@ -178,11 +182,160 @@ def split_sentence_lines(content: str) -> str:
 
 def extract_cipai_from_title(title: str):
     """xiu-ze 词条标题格式为 '词牌 题目' / '词牌' / '词牌 其X 题目'。"""
-    m = re.match(r"^([\u4e00-\u9fff]{2,6})(?:$|[\s·・])", title)
-    if not m:
-        return None
-    name = m.group(1)
-    return None if name == "失调名" else name
+    return PR.extract_cipai_prefix(title)
+
+
+# 旧版 xiu-ze 替换时跳过的体裁(曲/文/联等另行处理, 避免改动其特殊标点)
+XIUZE_REPLACE_EXCLUDE = {"曲", "联", "文", "赋", "辞赋", "偈颂", "赞", "琴操", "鼓吹曲"}
+PROSE_GENRES = {"赋", "文", "赞", "铭", "颂", "偈颂", "联", "其他", "新诗"}
+
+
+def load_known_cipai() -> set:
+    if not CIPAI_FILE.exists():
+        return set()
+    vals = json.loads(CIPAI_FILE.read_text(encoding="utf-8")).get("poems", {}).values()
+    # 过滤原映射中个别被截断成单字的错误词牌名(如「大」「红」)
+    return {v for v in vals if isinstance(v, str) and len(v) >= 2}
+
+
+def load_pingze_ids(path: Path) -> set:
+    """只解析 poem_pingze 里的 poem_id 集合(用于判断旧库某首是否有平仄行数据)。"""
+    if not path.exists():
+        return set()
+    raw = path.read_bytes()
+    ids = set()
+    pos = 0
+    prev = 0
+    n = len(raw)
+    while pos < n:
+        shift = 0
+        val = 0
+        while True:
+            b = raw[pos]
+            pos += 1
+            val |= (b & 0x7F) << shift
+            if b < 0x80:
+                break
+            shift += 7
+        poem_id = prev + val
+        prev = poem_id
+        shift = 0
+        blen = 0
+        while True:
+            b = raw[pos]
+            pos += 1
+            blen |= (b & 0x7F) << shift
+            if b < 0x80:
+                break
+            shift += 7
+        ids.add(poem_id)
+        pos += blen
+    return ids
+
+
+def _nalan_key(title: str, cc: opencc.OpenCC) -> str:
+    return re.sub(r"[\s·・•．.]+", "", cc.convert(title or "")).replace("著", "着")
+
+
+def load_nalan_index(cc: opencc.OpenCC) -> dict:
+    if not NALAN_FILE.exists():
+        return {}
+    src = json.loads(NALAN_FILE.read_text(encoding="utf-8"))
+    idx = {}
+    for r in src:
+        paras = []
+        for p in r.get("para") or []:
+            pp = re.sub(r"\s+", "", cc.convert((p or "").replace("\xa0", " ")).strip())
+            if pp:
+                paras.append(pp)
+        key = _nalan_key(r.get("title") or "", cc)
+        if key and paras:
+            idx[key] = paras
+    return idx
+
+
+def repair_nalan_content(title: str, content: str, nalan_index: dict, cc: opencc.OpenCC) -> str:
+    """按 chinese-poetry 纳兰词原段落边界给旧版(无句末标点)补上标点与换行, 保留旧版用字。"""
+    paras = nalan_index.get(_nalan_key(title, cc))
+    if not paras:
+        return content
+    old_tokens = [ch for ch in content if PR.is_poem_char(ch)]
+    lens = []
+    marks = []
+    for p in paras:
+        n = sum(1 for ch in p if PR.is_poem_char(ch))
+        if not n:
+            continue
+        lens.append(n)
+        marks.append(p[-1] if p[-1] in "。！？；：" else "。")
+    if not lens or sum(lens) != len(old_tokens):
+        return content
+    out = []
+    pos = 0
+    pi = 0
+    cum = 0
+    for ch in content:
+        if PR.is_poem_char(ch):
+            out.append(ch)
+            pos += 1
+            if pi < len(lens) and pos == cum + lens[pi]:
+                cum += lens[pi]
+                out.append(marks[pi])
+                pi += 1
+        elif ch in "\n\r":
+            continue
+        elif "\u2460" <= ch <= "\u2473" or "\u3251" <= ch <= "\u325f":
+            continue  # 去掉脚注圈号
+        else:
+            out.append(ch)
+    return normalize_content(split_sentence_lines("".join(out)))
+
+
+def scan_xiuze(cc: opencc.OpenCC, known_cipai: set):
+    """预扫描 xiu-ze CSV: 正文指纹 -> (标题, 朝代, 作者, 体裁, 按句分行的正文)。
+
+    同时提炼 xiu-ze「词」标题前缀作为补充词牌名(用于旧库中缺失的词牌)。
+    """
+    xiuze_map = {}
+    total = 0
+    skipped = 0
+    dup_internal = 0
+    cipai_names = set()
+    if not XIUZE_DIR.is_dir():
+        return xiuze_map, total, skipped, dup_internal, cipai_names
+    for fn in XIUZE_FILES:
+        path = XIUZE_DIR / fn
+        if not path.exists():
+            print(f"    WARNING missing {fn}", flush=True)
+            continue
+        with open(path, encoding="utf-8-sig", newline="") as fh:
+            rd = csv.reader(fh)
+            header = next(rd, None)
+            for row in rd:
+                if len(row) != 5:
+                    skipped += 1
+                    continue
+                total += 1
+                title = normalize_title(cc.convert(row[0].strip()))
+                dyn_name = clean_field(cc.convert(row[1].strip()))
+                dyn_name = DYNASTY_RENAME.get(dyn_name, dyn_name)
+                author = clean_field(cc.convert(row[2].strip()))
+                genre = row[3].strip()
+                raw_content = clean_xiuze_content(cc.convert(row[4].strip()))
+                dg = content_digest(raw_content)
+                if not title or not author or not dg:
+                    skipped += 1
+                    continue
+                if genre == "词":
+                    cp = PR.extract_cipai_prefix(title)
+                    if cp:
+                        cipai_names.add(cp)
+                if dg in xiuze_map:
+                    dup_internal += 1
+                    continue
+                content = normalize_content(split_sentence_lines(raw_content))
+                xiuze_map[dg] = (title, dyn_name, author, genre, content)
+    return xiuze_map, total, skipped, dup_internal, cipai_names
 
 
 # ----------------------------------------------------------------------------
@@ -222,7 +375,14 @@ CREATE TABLE poems (
   dynasty_id    INTEGER,
   collection_id INTEGER,
   content       TEXT NOT NULL,
-  cipai         TEXT
+  cipai         TEXT,
+  genre         TEXT
+);
+
+-- 结构校验: 仅存未通过「体裁结构校验规则」的篇目 (issues 为逗号分隔的问题码, 见 tools/poem_rules.py)
+CREATE TABLE poem_validation (
+  poem_id INTEGER PRIMARY KEY,
+  issues  TEXT NOT NULL
 );
 
 CREATE TABLE cipai_stats (
@@ -264,6 +424,7 @@ CREATE UNIQUE INDEX idx_authors_name ON authors(name);
 CREATE INDEX idx_poems_author    ON poems(author_id);
 CREATE INDEX idx_poems_title     ON poems(title);
 CREATE INDEX idx_poems_cipai     ON poems(cipai);
+CREATE INDEX idx_poems_genre     ON poems(genre);
 """
 
 
@@ -312,6 +473,11 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     collections: dict[tuple, int] = {}
     coll_cache: dict[str, tuple] = {}
     seen_digests: set[bytes] = set()   # 已入库正文指纹, 用于去重/补充
+    validation_rows: list = []         # (poem_id, "issue1,issue2")
+    validation_issue_counts: Counter = Counter()
+    validation_samples: dict = defaultdict(list)
+    repair_stats: Counter = Counter()
+    genre_counts: Counter = Counter()
 
     pid = 0
     uuid_to_pid: dict[str, int] = {}
@@ -323,8 +489,55 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     empty_content = 0
     invalid_uuid = 0
 
-    insert_poem = "INSERT INTO poems(id, uuid, title, author_id, dynasty_id, collection_id, content) VALUES (?,?,?,?,?,?,?)"
+    # 预加载: xiu-ze 语料(去重/体裁提示/标点模板)、平仄 poem_id、纳兰词原段落、手工标点校正
+    print("  scanning xiu-ze dataset ...", flush=True)
+    known_cipai = load_known_cipai()
+    xiuze_map, xiuze_total, xiuze_scan_skipped, xiuze_dup_internal, xiuze_cipai_names = scan_xiuze(cc, known_cipai)
+    known_cipai_all = known_cipai | xiuze_cipai_names
+    print(f"  xiu-ze scanned: raw {xiuze_total}, unique {len(xiuze_map)}, "
+          f"skipped {xiuze_scan_skipped}, internal-dup {xiuze_dup_internal}, "
+          f"cipai-names {len(known_cipai_all)} ({time.time()-t0:.1f}s)", flush=True)
+    pingze_ids = load_pingze_ids(PINGZE_FILE)
+    nalan_index = load_nalan_index(cc)
+    punct_fixes = json.loads(PUNCT_FIXES_FILE.read_text(encoding="utf-8")) if PUNCT_FIXES_FILE.exists() else {}
+    print(f"  preload: pingze_ids {len(pingze_ids)}, nalan src {len(nalan_index)}, punct fixes {len(punct_fixes)}", flush=True)
+
+    insert_poem = (
+        "INSERT INTO poems(id, uuid, title, author_id, dynasty_id, collection_id, content, cipai, genre) "
+        "VALUES (?,?,?,?,?,?,?,?,?)"
+    )
     insert_fts = "INSERT INTO poem_fts(rowid, title, content) VALUES (?,?,?)"
+
+    def validate_and_record(poem_id, genre, title, content, cipai):
+        issues = PR.validate_poem(genre, title, content, cipai)
+        if issues:
+            validation_rows.append((poem_id, ",".join(issues)))
+            for i in issues:
+                validation_issue_counts[i] += 1
+                if len(validation_samples[i]) < 6:
+                    validation_samples[i].append((poem_id, title, genre, issues, content[:80]))
+        return issues
+
+    def finalize_poem_text(genre, title, content, cipai, is_pz, poem_id):
+        """按体裁补全末尾标点并在无平仄数据时规范近体诗分行; 返回最终正文。"""
+        nonlocal repair_stats
+        if genre not in PROSE_GENRES and genre != "残篇":
+            s = content.rstrip()
+            if s and PR.is_meter_char(s[-1]):
+                s += "。"
+                repair_stats["append_period"] += 1
+            elif s and s[-1] in "，,、；;：:":
+                s = s[:-1] + "。"
+                repair_stats["trailing_comma"] += 1
+            content = s
+            if (not is_pz) and (genre in PR.REGULATED_METERS or genre in ("五言排律", "七言排律")):
+                iv0 = PR.validate_poem(genre, title, content, cipai)
+                if any(x in iv0 for x in ("sentence_punct", "line_punct", "end_punct")):
+                    nc = PR.normalize_regulated_punctuation(genre, content)
+                    if nc != content and content_digest(nc) == content_digest(content):
+                        content = nc
+                        repair_stats["norm_reg"] += 1
+        return content
 
     for fi, path in enumerate(files, 1):
         with open(path, encoding="utf-8") as fh:
@@ -368,6 +581,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
 
             ci = r.get("collection_info")
             cid = None
+            collection_name = None
             if ci:
                 raw_key = json.dumps(ci, ensure_ascii=False, sort_keys=True)
                 key = coll_cache.get(raw_key)
@@ -379,6 +593,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                         clean_field(cc.convert(str(ci.get("chapter") or ""))) or None,
                     )
                     coll_cache[raw_key] = key
+                collection_name = key[0]
                 cid = collections.get(key)
                 if cid is None:
                     cid = len(collections) + 1
@@ -391,7 +606,60 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 invalid_uuid += 1
                 ub = raw_uuid.encode("utf-8")[:16].ljust(16, b"\x00")
 
-            poem_rows.append((pid, ub, title, aid, did, cid, content))
+            # ---- 标点整理 ----
+            dg0 = content_digest(content)
+            hit = xiuze_map.get(dg0) if dg0 else None
+            is_pz = pid in pingze_ids
+            if author == "纳兰性德":
+                nc = repair_nalan_content(title, content, nalan_index, cc)
+                if nc != content:
+                    content = nc
+                    repair_stats["nalan"] += 1
+            elif hit and not (84001 <= pid <= 105503) and not (360 <= fi <= 370):
+                xz_title, xz_dyn, xz_author, xz_genre, xz_content = hit
+                if xz_genre not in XIUZE_REPLACE_EXCLUDE and not re.search(r"[（(]案", xz_content):
+                    if PR.punct_count(xz_content) > PR.punct_count(content):
+                        if is_pz:
+                            nc = PR.apply_punct_template(content, xz_content)
+                            if nc != content and PR.punct_count(nc) > PR.punct_count(content):
+                                content = nc
+                                repair_stats["pz_template"] += 1
+                        else:
+                            content = xz_content
+                            repair_stats["xz_replace"] += 1
+            if not is_pz:
+                ap = PR.auto_punctuate_plain(content)
+                if ap != content:
+                    content = ap
+                    repair_stats["auto_punct"] += 1
+            # 去掉句末脚注圈号(如 纳兰《卜算子》末尾 ②)
+            stripped = re.sub(r"\s*[\u2460-\u2473\u3251-\u325f]+\s*$", "", content)
+            if stripped != content:
+                content = stripped
+            dg_after = content_digest(content)
+            fix = punct_fixes.get(dg_after.hex()) if dg_after else None
+            if fix:
+                content = fix
+                repair_stats["punct_fix"] += 1
+
+            # 旧库词卷(84001..105503 五代/全宋词)与纳兰词补充缺失词牌
+            cipai = None
+            if 84001 <= pid <= 105503 or author == "纳兰性德":
+                cp = PR.extract_cipai_prefix(title) or PR.match_known_cipai(title, known_cipai_all)
+                if cp:
+                    cipai = cp
+                    repair_stats["cipai_fill"] += 1
+
+            clue_genre = hit[3] if hit else None
+            genre = PR.classify_poem(
+                title, content, cipai, clue_genre=clue_genre, volume_idx=fi,
+                dynasty=dyn_name, collection=collection_name, author=author, pid=pid,
+            )
+            content = finalize_poem_text(genre, title, content, cipai, is_pz, pid)
+            validate_and_record(pid, genre, title, content, cipai)
+            genre_counts[genre] += 1
+
+            poem_rows.append((pid, ub, title, aid, did, cid, content, cipai, genre))
             fts_rows.append((pid, bigrams(title), bigrams(content)))
             uuid_to_pid[ub.hex()] = pid
             dg = content_digest(content)
@@ -446,7 +714,15 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 cid = len(collections) + 1
                 collections[key] = cid
             ub = hashlib.md5(f"supplement|{title}|{author}|{content}".encode("utf-8")).digest()
-            con.execute(insert_poem, (pid, ub, title, aid, did, cid, content))
+            cipai = PR.match_known_cipai(title, known_cipai_all) if "·" in title else None
+            genre = PR.classify_poem(
+                title, content, cipai, clue_genre=None, volume_idx=0,
+                dynasty=dyn_name, collection=key[0], author=author, pid=pid,
+            )
+            content = finalize_poem_text(genre, title, content, cipai, False, pid)
+            validate_and_record(pid, genre, title, content, cipai)
+            genre_counts[genre] += 1
+            con.execute(insert_poem, (pid, ub, title, aid, did, cid, content, cipai, genre))
             con.execute(insert_fts, (pid, bigrams(title), bigrams(content)))
             uuid_to_pid[ub.hex()] = pid
             dg = content_digest(content)
@@ -458,95 +734,66 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
         print(f"  supplement {supp_file.name}: cumulative +{supplement_records} poems", flush=True)
 
     # ---- 补充 xiu-ze/Poetry (Chinese-Poetry-Corpus) 先秦至清: 仅追加现有库没有的篇目 ----
-    xiuze_total = 0
     xiuze_added = 0
     xiuze_dup_existing = 0
-    xiuze_dup_self = 0
-    xiuze_skipped = 0
+    xiuze_dup_self = xiuze_dup_internal
+    xiuze_skipped = xiuze_scan_skipped
     xiuze_cipai = 0
     xiuze_by_dyn: Counter = Counter()
     xiuze_cipai_added: Counter = Counter()
-    if XIUZE_DIR.is_dir():
-        print("  loading xiu-ze dataset ...", flush=True)
-        known_cipai = set()
-        if CIPAI_FILE.exists():
-            known_cipai = set(json.loads(CIPAI_FILE.read_text(encoding="utf-8")).get("poems", {}).values())
-        insert_poem_xz = (
-            "INSERT INTO poems(id, uuid, title, author_id, dynasty_id, collection_id, content, cipai) "
-            "VALUES (?,?,?,?,?,?,?,?)"
-        )
-        xiuze_seen: set[bytes] = set()
+    insert_poem_xz = (
+        "INSERT INTO poems(id, uuid, title, author_id, dynasty_id, collection_id, content, cipai, genre) "
+        "VALUES (?,?,?,?,?,?,?,?,?)"
+    )
+    if xiuze_map:
+        print("  loading xiu-ze dataset into db ...", flush=True)
         batch_poem = []
         batch_fts = []
-        for fn in XIUZE_FILES:
-            path = XIUZE_DIR / fn
-            if not path.exists():
-                print(f"    WARNING missing {fn}", flush=True)
+        for dg, (title, dyn_name, author, raw_genre, content) in xiuze_map.items():
+            if dg in seen_digests:
+                xiuze_dup_existing += 1
                 continue
-            with open(path, encoding="utf-8-sig", newline="") as fh:
-                rd = csv.reader(fh)
-                header = next(rd, None)
-                for row in rd:
-                    if len(row) != 5:
-                        xiuze_skipped += 1
-                        continue
-                    xiuze_total += 1
-                    title = normalize_title(cc.convert(row[0].strip()))
-                    dyn_name = clean_field(cc.convert(row[1].strip()))
-                    dyn_name = DYNASTY_RENAME.get(dyn_name, dyn_name)
-                    author = clean_field(cc.convert(row[2].strip()))
-                    genre = row[3].strip()
-                    content = clean_xiuze_content(cc.convert(row[4].strip()))
-                    dg = content_digest(content)
-                    if not title or not author or not dg:
-                        xiuze_skipped += 1
-                        continue
-                    if dg in seen_digests:
-                        xiuze_dup_existing += 1
-                        continue
-                    if dg in xiuze_seen:
-                        xiuze_dup_self += 1
-                        continue
-                    xiuze_seen.add(dg)
-                    seen_digests.add(dg)
-                    content = normalize_content(split_sentence_lines(content))
+            seen_digests.add(dg)
 
-                    did = dynasties.get(dyn_name)
-                    if did is None:
-                        did = len(dynasties) + 1
-                        dynasties[dyn_name] = did
-                    dynasty_counts[did] += 1
-                    xiuze_by_dyn[dyn_name] += 1
+            did = dynasties.get(dyn_name)
+            if did is None:
+                did = len(dynasties) + 1
+                dynasties[dyn_name] = did
+            dynasty_counts[did] += 1
+            xiuze_by_dyn[dyn_name] += 1
 
-                    aid = authors.get(author)
-                    if aid is None:
-                        aid = len(authors) + 1
-                        authors[author] = aid
-                    author_counts[aid] += 1
-                    author_dynasty[aid][did] += 1
+            aid = authors.get(author)
+            if aid is None:
+                aid = len(authors) + 1
+                authors[author] = aid
+            author_counts[aid] += 1
+            author_dynasty[aid][did] += 1
 
-                    cipai = None
-                    if genre == "词":
-                        cp = extract_cipai_from_title(title)
-                        if cp and cp in known_cipai:
-                            cipai = cp
-                            xiuze_cipai += 1
-                            xiuze_cipai_added[cp] += 1
+            genre = PR.canonical_from_xiuze(raw_genre, title, content)
+            cipai = None
+            if genre == "词":
+                cipai = PR.extract_cipai_prefix(title) or PR.match_known_cipai(title, known_cipai_all)
+                if cipai:
+                    xiuze_cipai += 1
+                    xiuze_cipai_added[cipai] += 1
+            content = finalize_poem_text(genre, title, content, cipai, False, pid + 1)
+            pid += 1
+            validate_and_record(pid, genre, title, content, cipai)
+            genre_counts[genre] += 1
 
-                    pid += 1
-                    ub = hashlib.blake2b(
-                        f"xiuze|{title}|{author}|{content}".encode("utf-8"), digest_size=16
-                    ).digest()
-                    batch_poem.append((pid, ub, title, aid, did, None, content, cipai))
-                    batch_fts.append((pid, bigrams(title), bigrams(content)))
-                    all_out_chars.update(title)
-                    all_out_chars.update(content)
-                    xiuze_added += 1
-                    if len(batch_poem) >= 20000:
-                        con.executemany(insert_poem_xz, batch_poem)
-                        con.executemany(insert_fts, batch_fts)
-                        batch_poem.clear()
-                        batch_fts.clear()
+            ub = hashlib.blake2b(
+                f"xiuze|{title}|{author}|{content}".encode("utf-8"), digest_size=16
+            ).digest()
+            batch_poem.append((pid, ub, title, aid, did, None, content, cipai, genre))
+            batch_fts.append((pid, bigrams(title), bigrams(content)))
+            all_out_chars.update(title)
+            all_out_chars.update(content)
+            xiuze_added += 1
+            if len(batch_poem) >= 20000:
+                con.executemany(insert_poem_xz, batch_poem)
+                con.executemany(insert_fts, batch_fts)
+                batch_poem.clear()
+                batch_fts.clear()
         if batch_poem:
             con.executemany(insert_poem_xz, batch_poem)
             con.executemany(insert_fts, batch_fts)
@@ -555,6 +802,16 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
               f"dup-self {xiuze_dup_self}, skipped {xiuze_skipped}, cipai {xiuze_cipai} "
               f"({len(xiuze_cipai_added)} kinds)", flush=True)
         print(f"  xiu-ze added by dynasty: {dict(xiuze_by_dyn.most_common())}", flush=True)
+
+    # ---- 结构校验记录 ----
+    if validation_rows:
+        con.executemany("INSERT INTO poem_validation(poem_id, issues) VALUES (?,?)", validation_rows)
+        con.commit()
+    print(f"  genre counts: {dict(genre_counts.most_common())}", flush=True)
+    print(f"  punctuation repairs: {dict(repair_stats)}", flush=True)
+    print(f"  validation: {len(validation_rows)} rows with issues, by issue: {dict(validation_issue_counts)}", flush=True)
+    for issue, rows in validation_samples.items():
+        print(f"    [{issue}] e.g. {rows[:3]}", flush=True)
 
     con.executemany(
         "INSERT INTO dynasties(id, name, poem_count) VALUES (?,?,?)",
@@ -596,6 +853,8 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
         cmap = json.loads(CIPAI_FILE.read_text(encoding="utf-8")).get("poems", {})
         rows = []
         for uuid_hex, name in cmap.items():
+            if not isinstance(name, str) or len(name) < 2:
+                continue  # 跳过被截断的单字错误词牌
             p = uuid_to_pid.get(uuid_hex)
             if p is not None:
                 rows.append((name, p))
@@ -696,6 +955,10 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
         "xiuze_commit": XIUZE_COMMIT,
         "xiuze_added": str(xiuze_added),
         "converter": "OpenCC t2s",
+        "validation_issues": str(len(validation_rows)),
+        "punctuation_repairs": json.dumps(dict(repair_stats), ensure_ascii=False, sort_keys=True),
+        "genre_rules": "tools/poem_rules.py",
+        "genre_counts": json.dumps(dict(sorted(genre_counts.items(), key=lambda kv: -kv[1])), ensure_ascii=False),
     }
     con.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)", list(meta.items()))
     con.commit()
@@ -714,11 +977,21 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
         "cipai_poems": con.execute("SELECT count(*) FROM poems WHERE cipai IS NOT NULL").fetchone()[0],
         "cipai_kinds": con.execute("SELECT count(*) FROM cipai_stats").fetchone()[0],
         "xiuze_added": xiuze_added,
+        "genres": con.execute("SELECT count(DISTINCT genre) FROM poems").fetchone()[0],
+        "no_genre": con.execute("SELECT count(*) FROM poems WHERE genre IS NULL").fetchone()[0],
+        "validation_issues": con.execute("SELECT count(*) FROM poem_validation").fetchone()[0],
     }
     print("  counts:", counts)
+    print("  genre counts:", con.execute("SELECT genre, count(*) FROM poems GROUP BY genre ORDER BY 2 DESC").fetchall())
+    print("  validation by issue:", con.execute(
+        "SELECT issues, count(*) FROM poem_validation GROUP BY issues ORDER BY 2 DESC LIMIT 15"
+    ).fetchall())
+    print("  repair stats:", dict(repair_stats))
     print("  dynasties:", con.execute("SELECT id, name, poem_count FROM dynasties ORDER BY id").fetchall())
     print("  top cipai:", con.execute("SELECT name, poem_count FROM cipai_stats ORDER BY poem_count DESC, name ASC LIMIT 8").fetchall())
     assert counts["poems"] == raw_records + supplement_records + xiuze_added, "poems count mismatch"
+    assert counts["no_genre"] == 0, "some poems have no genre"
+    assert counts["validation_issues"] == len(validation_rows)
     assert counts["pingze"] == pingze_count and counts["variants"] == variants_count
     print("  补缺 (杜牧《清明》等):", con.execute(
         "SELECT p.title, a.name, d.name, c.collection, p.content FROM poems p "

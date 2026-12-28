@@ -402,6 +402,11 @@ fun PoemDetailScreen(
                             MetaPill(dyn)
                             Spacer(Modifier.width(8.dp))
                         }
+                        val genre = p.genre
+                        if (!genre.isNullOrBlank()) {
+                            MetaPill(genre)
+                            Spacer(Modifier.width(8.dp))
+                        }
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))

@@ -290,7 +290,7 @@ class PoetryRepository(private val database: PoetryDatabase) {
     suspend fun getPoem(poemId: Long): PoemDetail? = database.query { conn ->
         val sql = """
             SELECT p.id, p.title, a.name, d.name, p.content,
-                   c.collection, c.volume, c.section, c.chapter, a.id
+                   c.collection, c.volume, c.section, c.chapter, a.id, p.genre
             FROM poems p
             JOIN authors a ON a.id = p.author_id
             LEFT JOIN dynasties d ON d.id = p.dynasty_id
@@ -307,6 +307,7 @@ class PoetryRepository(private val database: PoetryDatabase) {
                 author = st.getText(2),
                 dynasty = st.textOrNull(3),
                 content = st.getText(4),
+                genre = st.textOrNull(10),
                 collection = st.textOrNull(5),
                 volume = st.textOrNull(6),
                 section = st.textOrNull(7),

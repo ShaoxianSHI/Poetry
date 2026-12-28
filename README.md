@@ -17,9 +17,11 @@ dataset/                 原始数据
   volumes/               open-chinese/poetry-collection@9005ef8 的 volumes/（未改动）
   xiuze/                 xiu-ze/Poetry 先秦至清 CSV（约 229 MiB，不入 git；用 download.sh 重新下载）
 tools/
-  build_db.py            离线数据构建脚本（OpenCC 繁转简 → 规范化 → FTS5 bigram → xiu-ze 去重补充 → 补缺/简介/平仄/异文 → brotli）
+  build_db.py            离线数据构建脚本（OpenCC 繁转简 → 标点整理 → 体裁分类/结构校验 → FTS5 bigram → xiu-ze 去重补充 → 补缺/简介/平仄/异文 → brotli）
+  poem_rules.py          诗词体裁分类、结构校验规则与标点规范化（五绝/七律/排律/词牌/乐府/残篇等）
+  validate_db.py         校验结果汇总与逐首对拍脚本（--check 与 poem_validation 表对拍）
   requirements.txt       Python 依赖（opencc-python-reimplemented, brotli）
-  data/                  第三方预处理产物（chinese-poetry 的作者简介/补缺/平仄/异文 + 毛泽东诗词，说明见 data/README.md）
+  data/                  第三方预处理产物（chinese-poetry 的作者简介/补缺/平仄/异文/纳兰段落 + 毛泽东诗词，说明见 data/README.md）
   out/poetry.db          生成的未压缩数据库（gitignore）
 app/src/main/
   assets/poetry.db.br    压缩后的预置数据库（约 260 MiB，gitignore，构建生成）
@@ -42,10 +44,12 @@ dynasties(id INTEGER PK, name TEXT UNIQUE, poem_count INTEGER)
 authors(id INTEGER PK, name TEXT UNIQUE, dynasty_id INTEGER, poem_count INTEGER, bio TEXT)
 collections(id INTEGER PK, collection TEXT, volume TEXT, section TEXT, chapter TEXT)
 poems(id INTEGER PK, uuid BLOB(16), title TEXT, author_id INTEGER,
-      dynasty_id INTEGER, collection_id INTEGER, content TEXT, cipai TEXT)
+      dynasty_id INTEGER, collection_id INTEGER, content TEXT, cipai TEXT, genre TEXT)
   CREATE INDEX idx_poems_author ON poems(author_id);  -- 按作者
   CREATE INDEX idx_poems_title  ON poems(title);      -- 标题精确/前缀
   CREATE INDEX idx_poems_cipai  ON poems(cipai);      -- 按词牌
+  CREATE INDEX idx_poems_genre  ON poems(genre);      -- 按体裁
+poem_validation(poem_id INTEGER PK, issues TEXT)       -- 未通过结构校验的篇目与问题码
 cipai_stats(name TEXT PK, poem_count INTEGER)         -- 各词牌数量（首页热门词牌）
 t2s_map(src TEXT PK, dst TEXT)                        -- 3,751 个逐字繁→简映射（查询时转换用户输入）
 poem_pingze(poem_id INTEGER PK, data BLOB)            -- 平仄：每行 1 字节长度 + 2bit/字（平0 仄1 ○2 ？3）
@@ -79,7 +83,7 @@ CREATE VIRTUAL TABLE poem_fts USING fts5(
 | 毛泽东诗词 | +126 首 | 来自 `Sam-byte1/jinzhao-android@6eb0f0ee`（MIT），含 122 首 + 4 首存疑（出处标记「毛泽东诗词（存疑）」），朝代「现代」，出处含诗体/创作时间 |
 | 作者简介 | 11,751 / 39,222 位（含手工补充的毛泽东简介） | 全唐诗/全宋诗作者小传 + 全宋词词人简介，按作者朝代消歧，OpenCC 转简 |
 | 平仄 | 260,444 首 | 全唐诗/全宋诗逐字平仄，按正文行对齐；原始 JSON 104 MiB → 打包 4.9 MiB（入库 6.7 MiB） |
-| 词牌 | 80,636 首 / 1,471 个词牌 | 21,474 首来自全宋词/花间集/南唐/宋词三百首正文比对、纳兰性德、毛泽东词；59,162 首来自 xiu-ze「体裁=词」标题首段匹配已有词牌名单；正文存于 `poems.cipai` |
+| 词牌 | 88,347 首 / 2,723 个词牌 | 21,474 首来自全宋词/花间集/南唐/宋词三百首正文比对、纳兰性德、毛泽东词；66,746 首来自 xiu-ze「体裁=词」标题首段提取（不再限于已有词牌名）；旧库词卷 21,371 首按标题补全缺失词牌；正文存于 `poems.cipai` |
 | 异文 | 46,246 首 / 46,357 组 | 与全唐诗、全宋诗、全宋词、御定全唐詩、元曲、花间集、南唐二主词、纳兰性德、曹操诗集、唐诗三百首、宋词三百首、诗经、楚辞逐字比对，只存差异字 |
 
 > 与 chinese-poetry 正文重合度：87.8% 文本完全一致，其余主要是异体字/异文/断句差异；人工核验后真正缺失仅《清明》1 首。
@@ -94,16 +98,47 @@ CREATE VIRTUAL TABLE poem_fts USING fts5(
 - 朝代统一时间顺序（15 个）：先秦、秦、汉、魏晋、南北朝、隋、唐、五代、宋、辽、金、元、明、清、现代；原库「周」并入先秦、「晋」并入魏晋、原无朝代的 460 首花间集/南唐词记为五代。
 - 新增作者约 2.6 万位（无简介）；新增篇目无平仄/异文数据。
 
+### 体裁分类与结构校验
+
+`tools/poem_rules.py` 把每首诗词归入一个体裁（`poems.genre`），并按体裁做结构校验；未通过的写入 `poem_validation`，详情页作者信息行展示体裁标签。
+
+参考的分类框架：中国大百科全书「诗歌」条目与高校「古典诗歌体制」资料把古典诗歌分为**古体诗（古诗/古风、楚辞、乐府诗、歌行）**与**近体诗（绝句、律诗、排律，各分五/七言）**两大体系；词按词牌填写（调有定格、句有定数）；曲为曲牌体；另有赋、文、赞、铭、颂、偈颂、联等韵文。近体诗规则参考王力《诗词格律》：五绝 4 句 × 5 字、七绝 4 句 × 7 字、五律 8 句 × 5 字、七律 8 句 × 7 字、排律 10 句以上偶数句、两句一联、偶句押平声韵、中间两联对仗、讲究平仄粘对（本库校验**句数、每句字数、句末标点数/分行/标点完整性**，平仄与押韵仅作后续数据参考）。
+
+| 大类 | 体裁 (`genre`) | 结构规则 |
+| :--- | :--- | :--- |
+| 近体诗 | 五言绝句 / 七言绝句 | 4 句，每句 5 / 7 字；两句一联，偶句押韵；通常 2 个句末标点 |
+| 近体诗 | 五言律诗 / 七言律诗 | 8 句，每句 5 / 7 字；中间两联对仗，一韵到底；通常 4 个句末标点 |
+| 近体诗 | 五言排律 / 七言排律 | 10 句以上偶数句，每句 5 / 7 字；除首尾联外对仗，一韵到底 |
+| 古体诗 | 四言诗 / 五言古诗 / 七言古诗 | 通篇每句 4 / 5 / 7 字，不限句数，不讲究近体平仄对仗 |
+| 古体诗 | 杂言诗 | 长短句杂用 |
+| 古体诗 | 乐府诗 | 乐府旧题/新题、相和/杂曲/歌辞/竹枝词/琴操等，句式自由 |
+| 古体诗 | 歌行 | 标题含歌/行/吟/谣/引，篇幅较长（≥8 分句），句式自由 |
+| 古体诗 | 诗经 / 楚辞 | 诗经（四言为主，重章叠句）；楚辞（骚体，多「兮」字） |
+| 词 | 词 | 必须有词牌（`cipai`），标题含词牌名，长短句，缺词牌记为校验问题 |
+| 曲 | 曲 | 曲牌体/剧曲，可加衬字，句法灵活 |
+| 韵文/其他 | 赋、文、赞、铭、颂、偈颂、联 | 韵散结合或应用文体，只校验非空、标点存在 |
+| 特殊 | **残篇** | 残句/断句/佚句/缺词文/存目/短句（≤10 字且无标点）；不要求完整句数与标点 |
+| 其他 | 新诗、其他 | 未归入以上类别 |
+
+校验问题码（`poem_validation.issues`）：`empty` 正文为空、`end_punct` 末尾缺标点、`no_sentence_punct` 缺句末标点、`line_punct` 行尾缺标点、`sentence_punct` 句末标点数量不足、`meter` 句数/字数不符格律、`no_cipai` 词缺词牌、`cipai_title` 标题未含词牌名、`no_punct` 缺标点、`incomplete_text` 正文残缺（缺词文/缺字）。
+
+#### 本轮标点整理
+
+- **纳兰性德词**：旧库 257 首来自 `volume_370`，段落合并时丢了句末标点（如「夜深千帐灯风一更」）。现按 chinese-poetry 纳兰词原 `para` 段落边界为 256 首补回缺失的标点与换行（`tools/data/cp_nalan.json`），保留旧库用字；剩余 1 首原已完整。
+- **其它缺标点/缺句读**：与 xiu-ze 同篇（正文 token 相同）比对补全 100 首（86 首有平仄数据只注入标点、保持原分行以维持平仄逐行对齐；14 首无平仄数据采用 xiu-ze 分行），1 首无标点七律自动补「，。」并分行；屈原《云中君》按标准文本补标点（正文逐字一致）；67 首补末尾句号；1,921 首末尾为逗号/分号者改为句号；414 首近体诗/排律按「两句一联」规范分行与句末标点。
+- **校验结果**：1,103,278 首中 **618 首**（0.056%）仍有结构/标点问题，绝大多数为原始录入残缺（「（缺词文）」、缺字「□」、唐词无词牌名等），全部保存在 `poem_validation` 表中可逐条查询。体裁分布：七言律诗 254,094、七言绝句 219,265、五言律诗 189,108、五言古诗 94,058、词 89,128、五言绝句 42,984、七言古诗 37,490、曲 32,628、杂言诗 27,803、五言排律 23,124、乐府诗 15,862、联 14,446、偈颂 14,149、歌行 12,456、残篇 10,135、四言诗 8,173、六言诗 5,667、七言排律 5,573、赞 3,388、赋 2,407、楚辞 472、颂 335、诗经 305、铭 135、文 77、其他 15、新诗 1。
+
 ### 数据与体积
 
 | 项 | 数值 |
 | :--- | :--- |
 | 记录数 | 1,103,278（370 卷 369,597 + 补缺 1 + 毛泽东诗词 126 + xiu-ze 733,554） |
 | 作者 / 朝代 / 出处 | 39,222 / 15 / 1,093 |
-| 预置库未压缩 | 518.5 MiB（543,682,560 字节）：poems 303.8、FTS 141.2、标题索引 37.9、作者索引 11.7、词牌索引 10.2、平仄 6.7、作者 3.6、异文 1.4 |
-| `poetry.db.br`（assets，不入 git） | 260.6 MiB（273,267,233 字节，brotli -q 11） |
-| 首次启动解压后装机占用 | 约 518.5 MiB |
-| debug APK | 约 299.5 MiB（314,031,818 字节，含 assets、未 minify） |
+| 体裁 / 校验 | 27 种体裁；618 首（0.056%）未通过结构校验，存于 `poem_validation` |
+| 预置库未压缩 | 552.3 MiB（579,121,152 字节）：poems 316.9、FTS 141.2、标题索引 37.9、体裁索引 20.6、作者索引 11.7、词牌索引 10.3、平仄 6.7、作者 3.6、异文 1.4 |
+| `poetry.db.br`（assets，不入 git） | 263.4 MiB（276,223,946 字节，brotli -q 11） |
+| 首次启动解压后装机占用 | 约 552 MiB |
+| debug APK | 约 301.5 MiB（316,145,578 字节，含 assets、未 minify） |
 
 构建脚本自带校验：记录数一致、`PRAGMA integrity_check`、FTS5 integrity-check、FTS 与 LIKE 全量对拍（明月/春风/相思/静夜思/复照青苔/多词/三字词）、残留繁体检查。
 
@@ -122,7 +157,7 @@ CREATE VIRTUAL TABLE poem_fts USING fts5(
 python3 -m venv tools/.venv
 tools/.venv/bin/pip install -r tools/requirements.txt
 sh dataset/xiuze/download.sh                     # 下载 xiu-ze 先秦至清 CSV（约 229 MiB）
-tools/.venv/bin/python tools/build_db.py        # 约 15 分钟（brotli -q 11 占大部分）
+tools/.venv/bin/python tools/build_db.py        # 约 17 分钟（含 xiu-ze 预扫描 + 分类校验 + brotli -q 11）
 
 # 2) 构建 APK
 export ANDROID_HOME="$HOME/Library/Android/sdk"

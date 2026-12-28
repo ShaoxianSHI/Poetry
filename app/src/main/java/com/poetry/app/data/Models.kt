@@ -28,6 +28,8 @@ data class PoemDetail(
     val author: String,
     val dynasty: String?,
     val content: String,
+    /** 体裁: 五言绝句/七言律诗/词/曲/乐府诗/残篇等 (见 tools/poem_rules.py) */
+    val genre: String? = null,
     val collection: String?,
     val volume: String?,
     val section: String?,
