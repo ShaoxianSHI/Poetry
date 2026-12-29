@@ -42,6 +42,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
+import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
@@ -54,6 +55,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
@@ -90,6 +94,16 @@ fun SearchScreen(vm: MainViewModel, listState: LazyListState) {
     val cipaiList by vm.cipaiList.collectAsStateWithLifecycle()
     val randomLoading by vm.randomLoading.collectAsStateWithLifecycle()
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val inputFocusRequester = remember { FocusRequester() }
+
+    // 点击条件胶囊进入编辑: 自动聚焦输入框并弹出键盘
+    LaunchedEffect(state.editingCondition) {
+        if (state.editingCondition != null) {
+            inputFocusRequester.requestFocus()
+            keyboardController?.show()
+        }
+    }
 
     // 条件变化时回到结果顶部; 从详情返回时条件未变, 保留原来的滚动位置
     var lastScrolledConditions by remember { mutableStateOf(state.conditions) }
@@ -125,6 +139,7 @@ fun SearchScreen(vm: MainViewModel, listState: LazyListState) {
             SearchInputRow(
                 input = state.input,
                 field = state.field,
+                focusRequester = inputFocusRequester,
                 onInputChange = vm::onInputChange,
                 onFieldChange = vm::onFieldChange,
                 onAdd = {
@@ -136,6 +151,8 @@ fun SearchScreen(vm: MainViewModel, listState: LazyListState) {
                 Spacer(Modifier.height(8.dp))
                 ActiveConditionsRow(
                     conditions = state.conditions,
+                    editing = state.editingCondition,
+                    onEdit = vm::editCondition,
                     onRemove = vm::removeCondition,
                     onClearAll = vm::clearConditions,
                 )
@@ -185,6 +202,7 @@ fun SearchScreen(vm: MainViewModel, listState: LazyListState) {
 private fun SearchInputRow(
     input: String,
     field: SearchField,
+    focusRequester: FocusRequester,
     onInputChange: (String) -> Unit,
     onFieldChange: (SearchField) -> Unit,
     onAdd: () -> Unit,
@@ -217,7 +235,9 @@ private fun SearchInputRow(
                 BasicTextField(
                     value = input,
                     onValueChange = onInputChange,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester),
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -283,6 +303,8 @@ private fun FieldDropdown(field: SearchField, onSelect: (SearchField) -> Unit) {
 @Composable
 private fun ActiveConditionsRow(
     conditions: List<SearchCondition>,
+    editing: SearchCondition?,
+    onEdit: (SearchCondition) -> Unit,
     onRemove: (SearchCondition) -> Unit,
     onClearAll: () -> Unit,
 ) {
@@ -291,15 +313,27 @@ private fun ActiveConditionsRow(
         verticalArrangement = Arrangement.spacedBy(0.dp),
     ) {
         conditions.forEach { c ->
+            val isEditing = c == editing
             InputChip(
                 selected = true,
-                onClick = { onRemove(c) },
+                onClick = { onEdit(c) },
                 label = { Text("${c.field.label}：${c.value}") },
+                colors = if (isEditing) {
+                    InputChipDefaults.inputChipColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        labelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        trailingIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                } else {
+                    InputChipDefaults.inputChipColors()
+                },
                 trailingIcon = {
                     Icon(
                         Icons.Default.Close,
                         contentDescription = "移除条件",
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable { onRemove(c) },
                     )
                 },
             )

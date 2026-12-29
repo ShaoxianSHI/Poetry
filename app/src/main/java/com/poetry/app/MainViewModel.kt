@@ -37,6 +37,8 @@ data class SearchUiState(
     val field: SearchField = SearchField.KEYWORD,
     /** 已添加的搜索条件胶囊(AND 关系) */
     val conditions: List<SearchCondition> = emptyList(),
+    /** 正在编辑的条件(点击胶囊进入编辑, 确认后原位替换); null 表示普通新增 */
+    val editingCondition: SearchCondition? = null,
     val loading: Boolean = false,
     val loadingMore: Boolean = false,
     /** 需要高亮的词(关键词词项 + 标题条件) */
@@ -133,29 +135,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 放大镜 / 回车 / 输入框下方「搜索」按钮:
-     * 输入框有文字 -> 生成条件胶囊并搜索; 输入框为空 -> 用已有条件重新搜索
+     * 点击条件胶囊: 把该条件载入输入框进入编辑状态, 不立即删除/重新搜索。
+     * 再次点搜索时原位替换该条件; 若输入为空则取消编辑。
+     */
+    fun editCondition(cond: SearchCondition) {
+        searchState.update {
+            it.copy(
+                input = cond.value,
+                field = cond.field,
+                editingCondition = cond,
+            )
+        }
+    }
+
+    /**
+     * 放大镜 / 回车 / 搜索图标:
+     * 输入框有文字 -> 新增条件, 或原位替换正在编辑的条件后搜索;
+     * 输入框为空 -> 取消编辑(若有), 否则用已有条件重新搜索。
      */
     fun addConditionFromInput() {
         val st = searchState.value
         val value = st.input.trim()
+        val editing = st.editingCondition
         if (value.isEmpty()) {
+            if (editing != null) {
+                // 清空输入后点搜索: 取消编辑, 保留原条件
+                searchState.update { it.copy(editingCondition = null) }
+                return
+            }
             if (st.conditions.isNotEmpty()) launchSearch(st.conditions)
             return
         }
         val cond = SearchCondition(st.field, value)
-        val newConditions = if (cond in st.conditions) st.conditions else st.conditions + cond
-        searchState.update { it.copy(input = "", conditions = newConditions) }
+        val newConditions = when {
+            editing != null && editing in st.conditions -> {
+                val idx = st.conditions.indexOf(editing)
+                val replaced = st.conditions.toMutableList()
+                replaced[idx] = cond
+                replaced.distinct()
+            }
+            cond in st.conditions -> st.conditions
+            else -> st.conditions + cond
+        }
+        searchState.update {
+            it.copy(input = "", conditions = newConditions, editingCondition = null)
+        }
         launchSearch(newConditions)
     }
 
     fun removeCondition(cond: SearchCondition) {
-        val newConditions = searchState.value.conditions - cond
+        val st = searchState.value
+        val wasEditing = st.editingCondition == cond
+        val newConditions = st.conditions - cond
+        val clearInput = if (wasEditing) "" else st.input
+        val restoreField = if (wasEditing) SearchField.KEYWORD else st.field
         if (newConditions.isEmpty()) {
             searchJob?.cancel()
             searchState.update {
                 it.copy(
+                    input = clearInput,
+                    field = restoreField,
                     conditions = emptyList(),
+                    editingCondition = null,
                     loading = false,
                     loadingMore = false,
                     poems = emptyList(),
@@ -167,7 +208,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         } else {
-            searchState.update { it.copy(conditions = newConditions) }
+            searchState.update {
+                it.copy(
+                    input = clearInput,
+                    field = restoreField,
+                    conditions = newConditions,
+                    editingCondition = if (wasEditing) null else it.editingCondition,
+                )
+            }
             launchSearch(newConditions)
         }
     }
@@ -185,6 +233,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 input = "",
                 conditions = emptyList(),
+                editingCondition = null,
                 loading = false,
                 loadingMore = false,
                 poems = emptyList(),
