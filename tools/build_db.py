@@ -71,7 +71,7 @@ DYNASTY_ORDER = [
 ]
 # 原库朝代名 -> 统一朝代名
 DYNASTY_RENAME = {"周": "先秦", "晋": "魏晋"}
-DB_VERSION = 8
+DB_VERSION = 9
 EXPECTED_RECORDS = 369597
 
 # cp_variants.json 里的来源编码 -> 展示名
@@ -637,6 +637,9 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     format_stats: Counter = Counter()
     replaced_content_ids: set[int] = set()   # 勘误替换正文的旧库/补遗篇目 (异文/平仄需重算或跳过)
     stale_pingze_ids: set[int] = set()      # 勘误后正文分行字数变化的旧库篇目 (旧平仄行对齐失效)
+    dropped_old = 0
+    dropped_supp = 0
+    dropped_xiuze = 0
 
     pid = 0
     uuid_to_pid: dict[str, int] = {}
@@ -669,8 +672,12 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     erratum_raw = json.loads(ERRATUM_FILE.read_text(encoding="utf-8")) if ERRATUM_FILE.exists() else {}
     errata = {int(k): v for k, v in (erratum_raw.get("poems") or {}).items()}
     errata_xiuze = erratum_raw.get("xiuze") or {}
+    author_aliases = erratum_raw.get("author_aliases") or {}
+    author_dynasties = erratum_raw.get("author_dynasties") or {}
+    drop_poem_ids = {int(x) for x in (erratum_raw.get("drop_poem_ids") or [])}
     print(f"  preload: pingze_ids {len(pingze_ids)}, nalan src {len(nalan_index)}, punct fixes {len(punct_fixes)}, "
-          f"errata old/supp {len(errata)}, xiuze {len(errata_xiuze)}", flush=True)
+          f"errata old/supp {len(errata)}, xiuze {len(errata_xiuze)}, aliases {len(author_aliases)}, "
+          f"dynasty fixes {len(author_dynasties)}, drop ids {len(drop_poem_ids)}", flush=True)
 
     insert_poem = (
         "INSERT INTO poems(id, uuid, title, author_id, dynasty_id, collection_id, content, cipai, genre) "
@@ -679,6 +686,8 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     insert_fts = "INSERT INTO poem_fts(rowid, title, content) VALUES (?,?,?)"
 
     def validate_and_record(poem_id, genre, title, content, cipai):
+        if poem_id in drop_poem_ids:
+            return []
         issues = PR.validate_poem(genre, title, content, cipai)
         if issues:
             validation_rows.append((poem_id, ",".join(issues)))
@@ -736,6 +745,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
             if author is None:
                 author = clean_field(cc.convert(raw_author))
                 conv_author_cache[raw_author] = author
+            author = author_aliases.get(author, author)
             aid = authors.get(author)
             if aid is None:
                 aid = len(authors) + 1
@@ -746,6 +756,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
             # 原库中 460 首无朝代的花间集/南唐词记为五代; 周/晋 并入先秦/魏晋
             dyn_name = clean_field(cc.convert(dyn_raw)) if dyn_raw else "五代"
             dyn_name = DYNASTY_RENAME.get(dyn_name, dyn_name)
+            dyn_name = author_dynasties.get(author, dyn_name)
             did = None
             if dyn_name:
                 did = dynasties.get(dyn_name)
@@ -884,9 +895,12 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
             validate_and_record(pid, genre, title, content, cipai)
             genre_counts[genre] += 1
 
-            poem_rows.append((pid, ub, title, aid, did, cid, content, cipai, genre))
-            fts_rows.append((pid, bigrams(title), bigrams(content)))
-            uuid_to_pid[ub.hex()] = pid
+            if pid in drop_poem_ids:
+                dropped_old += 1
+            else:
+                poem_rows.append((pid, ub, title, aid, did, cid, content, cipai, genre))
+                fts_rows.append((pid, bigrams(title), bigrams(content)))
+                uuid_to_pid[ub.hex()] = pid
             dg = content_digest(content)
             if dg:
                 seen_digests.add(dg)
@@ -913,6 +927,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
             title = normalize_title(cc.convert(s.get("title") or ""))
             content = normalize_content(cc.convert(s.get("content") or ""))
             author = clean_field(cc.convert(s.get("author") or ""))
+            author = author_aliases.get(author, author)
             efix = errata.get(pid)
             fixed_cipai = None
             fixed_genre = None
@@ -934,6 +949,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
             author_counts[aid] += 1
             dyn_name = clean_field(cc.convert(s.get("dynasty") or "")) or None
             dyn_name = DYNASTY_RENAME.get(dyn_name, dyn_name) if dyn_name else None
+            dyn_name = author_dynasties.get(author, dyn_name)
             did = None
             if dyn_name:
                 did = dynasties.get(dyn_name)
@@ -969,9 +985,12 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 format_stats[fmt_src] += 1
             validate_and_record(pid, genre, title, content, cipai)
             genre_counts[genre] += 1
-            con.execute(insert_poem, (pid, ub, title, aid, did, cid, content, cipai, genre))
-            con.execute(insert_fts, (pid, bigrams(title), bigrams(content)))
-            uuid_to_pid[ub.hex()] = pid
+            if pid in drop_poem_ids:
+                dropped_supp += 1
+            else:
+                con.execute(insert_poem, (pid, ub, title, aid, did, cid, content, cipai, genre))
+                con.execute(insert_fts, (pid, bigrams(title), bigrams(content)))
+                uuid_to_pid[ub.hex()] = pid
             dg = content_digest(content)
             if dg:
                 seen_digests.add(dg)
@@ -1001,7 +1020,14 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 xiuze_dup_existing += 1
                 continue
             seen_digests.add(dg)
+            next_pid = pid + 1
+            if next_pid in drop_poem_ids:
+                pid = next_pid
+                dropped_xiuze += 1
+                continue
 
+            author = author_aliases.get(author, author)
+            dyn_name = author_dynasties.get(author, dyn_name)
             did = dynasties.get(dyn_name)
             if did is None:
                 did = len(dynasties) + 1
@@ -1092,6 +1118,18 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
               f"({len(xiuze_cipai_added)} kinds)", flush=True)
         print(f"  xiu-ze added by dynasty: {dict(xiuze_by_dyn.most_common())}", flush=True)
 
+    # ---- 按实际入库篇目重新统计 (作者异名合并/朝代修正/重复剔除后) ----
+    genre_counts = Counter({g: n for g, n in con.execute("SELECT genre, count(*) FROM poems GROUP BY genre")})
+    dynasty_counts = Counter({d: n for d, n in con.execute("SELECT dynasty_id, count(*) FROM poems WHERE dynasty_id IS NOT NULL GROUP BY dynasty_id")})
+    author_counts = Counter({a: n for a, n in con.execute("SELECT author_id, count(*) FROM poems GROUP BY author_id")})
+    author_dynasty = defaultdict(Counter)
+    # 按各作者首次出现(最小 poem_id)的顺序填充, 保持作者跨朝代时的原朝代取舍规则
+    for aid, did, n in con.execute(
+        "SELECT author_id, dynasty_id, count(*) FROM poems WHERE dynasty_id IS NOT NULL "
+        "GROUP BY author_id, dynasty_id ORDER BY min(id)"
+    ):
+        author_dynasty[aid][did] = n
+
     # ---- 结构校验记录 ----
     if validation_rows:
         con.executemany("INSERT INTO poem_validation(poem_id, issues) VALUES (?,?)", validation_rows)
@@ -1117,16 +1155,30 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
         dc = author_dynasty.get(aid)
         did = dc.most_common(1)[0][0] if dc else None
         bio = None
-        b = bios.get(name)
-        if b:
+        # 合并同一作者的异名简介 (如 后主煜 → 李煜), 并按朝代优先取对应小传
+        name_candidates = [name] + [alias for alias, canon in author_aliases.items() if canon == name]
+        bio_sources = [bios[nm] for nm in name_candidates if isinstance(bios.get(nm), dict)]
+        for b in bio_sources:
             if b.get("manual"):
                 bio = b["manual"]
+                break
+        if bio is None and bio_sources:
+            dyn_name = dyn_names.get(did)
+            if dyn_name == "唐":
+                order = ("tang", "ci", "song")
+            elif dyn_name == "宋":
+                order = ("ci", "song", "tang")
+            elif dyn_name == "五代":
+                order = ("tang", "ci", "song")
             else:
-                dyn_name = dyn_names.get(did)
-                if dyn_name == "唐":
-                    bio = b.get("tang") or b.get("ci") or b.get("song")
-                elif dyn_name == "宋":
-                    bio = b.get("ci") or b.get("song") or b.get("tang")
+                order = ()
+            for field in order:
+                for b in bio_sources:
+                    if b.get(field):
+                        bio = b[field]
+                        break
+                if bio:
+                    break
         if bio:
             bio_count += 1
         author_rows.append((aid, name, did, author_counts.get(aid, 0), bio))
@@ -1187,7 +1239,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 if byte < 0x80:
                     break
                 shift += 7
-            if poem_id not in stale_pingze_ids:
+            if poem_id not in stale_pingze_ids and poem_id not in drop_poem_ids:
                 rows.append((poem_id, sqlite3.Binary(raw[pos:pos + blen])))
             pos += blen
         con.executemany("INSERT INTO poem_pingze(poem_id, data) VALUES (?,?)", rows)
@@ -1239,9 +1291,11 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     con.commit()
 
     # 元信息写入数据库
+    actual_records = (raw_records - dropped_old) + (supplement_records - dropped_supp) + xiuze_added
     meta = {
         "version": str(DB_VERSION),
-        "records": str(pid),
+        "records": str(actual_records),
+        "deduped_poems": str(dropped_old + dropped_supp + dropped_xiuze),
         "supplement": str(supplement_records),
         "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": "open-chinese/poetry-collection@9005ef8 volumes/ + chinese-poetry/chinese-poetry@b8594f81 + Sam-byte1/jinzhao-android@6eb0f0ee (毛泽东诗词) + xiu-ze/Poetry@" + XIUZE_COMMIT[:8] + " (先秦至清)",
@@ -1277,6 +1331,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
         "validation_issues": con.execute("SELECT count(*) FROM poem_validation").fetchone()[0],
     }
     print("  counts:", counts)
+    print(f"  dedupe: old {dropped_old}, supplement {dropped_supp}, xiuze {dropped_xiuze}, total dropped {dropped_old+dropped_supp+dropped_xiuze}")
     print("  genre counts:", con.execute("SELECT genre, count(*) FROM poems GROUP BY genre ORDER BY 2 DESC").fetchall())
     print("  validation by issue:", con.execute(
         "SELECT issues, count(*) FROM poem_validation GROUP BY issues ORDER BY 2 DESC LIMIT 15"
@@ -1284,7 +1339,8 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     print("  repair stats:", dict(repair_stats))
     print("  dynasties:", con.execute("SELECT id, name, poem_count FROM dynasties ORDER BY id").fetchall())
     print("  top cipai:", con.execute("SELECT name, poem_count FROM cipai_stats ORDER BY poem_count DESC, name ASC LIMIT 8").fetchall())
-    assert counts["poems"] == raw_records + supplement_records + xiuze_added, "poems count mismatch"
+    assert counts["poems"] == actual_records, "poems count mismatch"
+    assert actual_records == (raw_records - dropped_old) + (supplement_records - dropped_supp) + xiuze_added
     assert counts["no_genre"] == 0, "some poems have no genre"
     assert counts["validation_issues"] == len(validation_rows)
     assert counts["pingze"] == pingze_count and counts["variants"] == variants_count
@@ -1378,7 +1434,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
 
     meta_path = ASSET_DIR / "poetry.db.meta"
     meta_path.write_text(
-        f"version={DB_VERSION}\nsize={db_size}\nsha256={sha}\nrecords={pid}\n",
+        f"version={DB_VERSION}\nsize={db_size}\nsha256={sha}\nrecords={actual_records}\n",
         encoding="utf-8",
     )
     print(f"meta : {meta_path}")
