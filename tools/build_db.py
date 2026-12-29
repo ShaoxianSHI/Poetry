@@ -32,6 +32,7 @@ import brotli
 import opencc
 
 import poem_rules as PR
+import cipai_format as CF
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INPUT = ROOT / "dataset" / "volumes"
@@ -47,6 +48,7 @@ SUPPLEMENT_FILES = [
 PINGZE_FILE = DATA_DIR / "cp_pingze.bin"
 VARIANTS_FILE = DATA_DIR / "cp_variants.json"
 CIPAI_FILE = DATA_DIR / "cipai_map.json"
+CIPAI_PATTERNS_FILE = DATA_DIR / "cipai_patterns.json"   # 龙榆生/钦定词谱排版模板 (tools/build_cipai_patterns.py 生成)
 NALAN_FILE = DATA_DIR / "cp_nalan.json"            # chinese-poetry 纳兰词(按原段落补全标点)
 PUNCT_FIXES_FILE = DATA_DIR / "punct_fixes.json"   # 个别旧版缺标点篇目的手工校正(正文 token 指纹 -> 规范标点正文)
 # xiu-ze/Poetry (Chinese-Poetry-Corpus) 补充语料: 先秦至清 (不含近现代/当代)
@@ -67,7 +69,7 @@ DYNASTY_ORDER = [
 ]
 # 原库朝代名 -> 统一朝代名
 DYNASTY_RENAME = {"周": "先秦", "晋": "魏晋"}
-DB_VERSION = 6
+DB_VERSION = 7
 EXPECTED_RECORDS = 369597
 
 # cp_variants.json 里的来源编码 -> 展示名
@@ -291,6 +293,30 @@ def repair_nalan_content(title: str, content: str, nalan_index: dict, cc: opencc
     return normalize_content(split_sentence_lines("".join(out)))
 
 
+def infer_cipai_from_title(title, content, longyu, couyun, require_match=True):
+    """旧库中未进词牌映射的唐五代词: 标题即词牌且正文结构能匹配词谱时补判为词。"""
+    if PR.title_marker_genre(title):
+        return None
+    head = re.split(r"[\s·・]+", (title or "").strip(), 1)[0]
+    if not head:
+        return None
+    pats = longyu.get(head) or couyun.get(head)
+    target = head
+    if not pats:
+        for alt in CF.ALIASES.get(head, []):
+            pats = longyu.get(alt) or couyun.get(alt)
+            if pats:
+                target = alt
+                break
+    if not pats:
+        return None
+    if require_match:
+        toks, _ = CF.tokenize_content(content)
+        if not any(t[1] == len(toks) for t in pats):
+            return None
+    return target
+
+
 def scan_xiuze(cc: opencc.OpenCC, known_cipai: set):
     """预扫描 xiu-ze CSV: 正文指纹 -> (标题, 朝代, 作者, 体裁, 按句分行的正文)。
 
@@ -478,6 +504,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     validation_samples: dict = defaultdict(list)
     repair_stats: Counter = Counter()
     genre_counts: Counter = Counter()
+    format_stats: Counter = Counter()
 
     pid = 0
     uuid_to_pid: dict[str, int] = {}
@@ -491,9 +518,14 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
 
     # 预加载: xiu-ze 语料(去重/体裁提示/标点模板)、平仄 poem_id、纳兰词原段落、手工标点校正
     print("  scanning xiu-ze dataset ...", flush=True)
+    cipai_meta = json.loads(CIPAI_FILE.read_text(encoding="utf-8")) if CIPAI_FILE.exists() else {}
+    uuid_cipai_map = cipai_meta.get("poems", {})
     known_cipai = load_known_cipai()
+    longyu_patterns, couyun_patterns = CF.load_patterns_file(CIPAI_PATTERNS_FILE)
     xiuze_map, xiuze_total, xiuze_scan_skipped, xiuze_dup_internal, xiuze_cipai_names = scan_xiuze(cc, known_cipai)
     known_cipai_all = known_cipai | xiuze_cipai_names
+    print(f"  cipai patterns: longyu {len(longyu_patterns)} names, couyun {len(couyun_patterns)} names"
+          + ("" if longyu_patterns else "  WARNING: tools/data/cipai_patterns.json missing!"), flush=True)
     print(f"  xiu-ze scanned: raw {xiuze_total}, unique {len(xiuze_map)}, "
           f"skipped {xiuze_scan_skipped}, internal-dup {xiuze_dup_internal}, "
           f"cipai-names {len(known_cipai_all)} ({time.time()-t0:.1f}s)", flush=True)
@@ -642,13 +674,27 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 content = fix
                 repair_stats["punct_fix"] += 1
 
-            # 旧库词卷(84001..105503 五代/全宋词)与纳兰词补充缺失词牌
+            # 旧库词卷(84001..105503 五代/全宋词)与纳兰词补充缺失词牌; 同时提前采用词牌映射以正确判定体裁
             cipai = None
-            if 84001 <= pid <= 105503 or author == "纳兰性德":
+            mapped_cp = uuid_cipai_map.get(ub.hex())
+            if isinstance(mapped_cp, str) and len(mapped_cp) >= 2:
+                cipai = mapped_cp
+            if not cipai and (84001 <= pid <= 105503 or author == "纳兰性德"):
                 cp = PR.extract_cipai_prefix(title) or PR.match_known_cipai(title, known_cipai_all)
                 if cp:
                     cipai = cp
                     repair_stats["cipai_fill"] += 1
+            if not cipai:
+                cp = infer_cipai_from_title(title, content, longyu_patterns, couyun_patterns)
+                if cp:
+                    cipai = cp
+                    repair_stats["cipai_infer"] += 1
+            if not cipai and hit and hit[3] == "词":
+                # xiu-ze 标注为词、标题也是词牌但正文为变体/残损的旧库词
+                cp = infer_cipai_from_title(title, content, longyu_patterns, couyun_patterns, require_match=False)
+                if cp:
+                    cipai = cp
+                    repair_stats["cipai_clue"] += 1
 
             clue_genre = hit[3] if hit else None
             genre = PR.classify_poem(
@@ -656,6 +702,9 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 dynasty=dyn_name, collection=collection_name, author=author, pid=pid,
             )
             content = finalize_poem_text(genre, title, content, cipai, is_pz, pid)
+            if genre == "词":
+                content, fmt_src = CF.format_ci(content, cipai, title, longyu_patterns, couyun_patterns)
+                format_stats[fmt_src] += 1
             validate_and_record(pid, genre, title, content, cipai)
             genre_counts[genre] += 1
 
@@ -720,6 +769,9 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 dynasty=dyn_name, collection=key[0], author=author, pid=pid,
             )
             content = finalize_poem_text(genre, title, content, cipai, False, pid)
+            if genre == "词":
+                content, fmt_src = CF.format_ci(content, cipai, title, longyu_patterns, couyun_patterns)
+                format_stats[fmt_src] += 1
             validate_and_record(pid, genre, title, content, cipai)
             genre_counts[genre] += 1
             con.execute(insert_poem, (pid, ub, title, aid, did, cid, content, cipai, genre))
@@ -777,6 +829,9 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                     xiuze_cipai += 1
                     xiuze_cipai_added[cipai] += 1
             content = finalize_poem_text(genre, title, content, cipai, False, pid + 1)
+            if genre == "词":
+                content, fmt_src = CF.format_ci(content, cipai, title, longyu_patterns, couyun_patterns)
+                format_stats[fmt_src] += 1
             pid += 1
             validate_and_record(pid, genre, title, content, cipai)
             genre_counts[genre] += 1
@@ -809,6 +864,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
         con.commit()
     print(f"  genre counts: {dict(genre_counts.most_common())}", flush=True)
     print(f"  punctuation repairs: {dict(repair_stats)}", flush=True)
+    print(f"  cipai format: {dict(format_stats)}", flush=True)
     print(f"  validation: {len(validation_rows)} rows with issues, by issue: {dict(validation_issue_counts)}", flush=True)
     for issue, rows in validation_samples.items():
         print(f"    [{issue}] e.g. {rows[:3]}", flush=True)
@@ -957,6 +1013,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
         "converter": "OpenCC t2s",
         "validation_issues": str(len(validation_rows)),
         "punctuation_repairs": json.dumps(dict(repair_stats), ensure_ascii=False, sort_keys=True),
+        "cipai_format": json.dumps(dict(format_stats), ensure_ascii=False, sort_keys=True),
         "genre_rules": "tools/poem_rules.py",
         "genre_counts": json.dumps(dict(sorted(genre_counts.items(), key=lambda kv: -kv[1])), ensure_ascii=False),
     }

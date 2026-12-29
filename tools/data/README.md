@@ -13,9 +13,15 @@
 | `cipai_map.json` | 词牌映射：`{uuid_hex: 词牌名}`，共 21,474 首词（全宋词 + 花间集/南唐二主词 + 宋词三百首按正文比对；纳兰性德 251 首、毛泽东词 41 首按词牌名单/词条类别匹配），1,471 个词牌；另附 `top` 为词频前 8 名 | 0.97 MiB |
 | `cp_nalan.json` | 纳兰词原段落数据（来自 chinese-poetry `纳兰性德/纳兰性德诗集.json`，258 条）：`para` 数组保留原词分段；构建时按 `para` 字数边界为旧库 257 首纳兰词补回缺失的句末标点与换行（保留旧库用字） | 78 KiB |
 | `punct_fixes.json` | 个别旧版缺标点篇目的手工校正：`{正文 token 指纹 hex: 规范标点正文}`，目前仅屈原《云中君》1 条（正文 token 序列与旧版完全一致，只补标点） | <1 KiB |
+| `cipai_patterns.json` | 词牌格律排版模板（不入 git，由 `tools/build_cipai_patterns.py` 生成）：龙榆生《唐宋词格律》153 调/203 格（264 个名称含别名）+ 钦定词谱 817 调/2289 格（845 个名称含别名），保存每个词牌各体的分句字数与「，/。」位置；`tools/cipai_format.py` 据此统一词作排版 | 0.58 MiB |
 
 `cp_bios.json` 中另含一条手工补充的「毛泽东」简介（`manual` 字段）。
-`tools/poem_rules.py` 定义诗词体裁分类（`genre`）与结构校验规则（`poem_validation`）：分类综合来源体裁提示（xiu-ze 体裁列）、卷次（李白/杜甫等全唐诗、全宋词、元曲）、词牌、标题标志与分句字数；校验关注近体诗句数/字数、句末标点数、词牌与标题一致性、标点完整性等。
+`tools/poem_rules.py` 定义诗词体裁分类（`genre`）与结构校验规则（`poem_validation`）：分类综合来源体裁提示（xiu-ze 体裁列）、卷次（李白/杜甫等全唐诗、全宋词、元曲）、词牌、标题标志与分句字数；校验关注近体诗句数/字数、句末标点数、词牌与标题一致性、词排版（`ci_format`：统一为逗号+句号、句号分行）等。
+
+`cipai_patterns.json` 的来源与生成：
+- 龙榆生《唐宋词格律》XML：`https://raw.githubusercontent.com/wmjordan/longyusheng.org/master/唐宋词格律.xml`（UTF-16；提供 153 调 203 格的句读、顿号与逗号/句号位置）
+- 钦定词谱：`https://github.com/hulbji/couyun`（MIT）的 `couyun/ci_pu/ci_index.json` 与 `ci_list/cipai_*.json`（817 调 2289 格，按 `句/读/韵/叶/叠` 标记还原）
+- 生成：`tools/.venv/bin/python tools/build_cipai_patterns.py --longyu <唐宋词格律.xml> --couyun <couyun/ci_pu>`
 
 补充说明：
 - 平仄只保留能与现有库正文逐行对齐的 260,444 首（约 70.5%，唐/宋诗为主）；`data/` 原始 JSON 104 MiB，打包后 4.9 MiB。

@@ -292,6 +292,13 @@ def classify_poem(title, content, cipai=None, clue_genre=None, volume_idx=0,
     content = content or ""
     if is_fragment_title(title, content):
         return "残篇"
+    # 原库中题作「相和歌辞/杂曲歌辞…」的乐府体, 即使同调有词牌名也归乐府诗
+    if re.match(
+        r"^(相和歌辞|杂曲歌辞|杂歌谣辞|鼓吹曲辞|横吹曲辞|郊庙歌辞|燕射歌辞|"
+        r"清商曲辞|舞曲歌辞|琴曲歌辞|近代曲辞|新乐府辞)",
+        title,
+    ):
+        return "乐府诗"
     # 原库 volume 1 的几组特殊合集
     if volume_idx == 1:
         if collection == "诗经":
@@ -445,6 +452,10 @@ def validate_poem(genre, title, content, cipai=None):
             issues.append("cipai_title")
         if not re.search(r"[。！？!?]", clean):
             issues.append("no_sentence_punct")
+        ci_lines = [ln.strip() for ln in strip_notes(content).split("\n") if ln.strip()]
+        if (not ci_lines or any(not ln.endswith("。") for ln in ci_lines)
+                or re.search(r"[！？；：、,!?;:]", clean)):
+            issues.append("ci_format")
     elif genre in ("曲", "乐府诗", "歌行", "诗经", "楚辞", "赋", "文", "赞", "铭", "颂", "偈颂", "联", "新诗", "其他"):
         if not re.search(r"[，。！？；：、,.!?;:]", clean):
             issues.append("no_punct")
@@ -498,4 +509,5 @@ ISSUE_NAMES = {
     "cipai_title": "标题未含词牌名",
     "no_punct": "缺少标点",
     "incomplete_text": "正文残缺(缺词文/缺字)",
+    "ci_format": "词排版非统一格式(逗号+句号、分行)",
 }

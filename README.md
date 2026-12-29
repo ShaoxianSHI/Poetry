@@ -19,6 +19,8 @@ dataset/                 原始数据（均不入 git，获取方式见「开发
 tools/
   build_db.py            离线数据构建脚本（OpenCC 繁转简 → 标点整理 → 体裁分类/结构校验 → FTS5 bigram → xiu-ze 去重补充 → 补缺/简介/平仄/异文 → brotli）
   poem_rules.py          诗词体裁分类、结构校验规则与标点规范化（五绝/七律/排律/词牌/乐府/残篇等）
+  cipai_format.py        词牌排版：按龙榆生/钦定词谱统一词作为「逗号+句号」、句号分行，含回退规则
+  build_cipai_patterns.py 生成 tools/data/cipai_patterns.json（龙榆生 XML + 钦定词谱 JSON）
   validate_db.py         校验结果汇总与逐首对拍脚本（--check 与 poem_validation 表对拍）
   requirements.txt       Python 依赖（opencc-python-reimplemented, brotli）
   data/                  第三方预处理产物（chinese-poetry 的作者简介/补缺/平仄/异文/纳兰段落 + 毛泽东诗词，*.json/*.bin 不入 git，说明见 data/README.md）
@@ -83,7 +85,7 @@ CREATE VIRTUAL TABLE poem_fts USING fts5(
 | 毛泽东诗词 | +126 首 | 来自 `Sam-byte1/jinzhao-android@6eb0f0ee`（MIT），含 122 首 + 4 首存疑（出处标记「毛泽东诗词（存疑）」），朝代「现代」，出处含诗体/创作时间 |
 | 作者简介 | 11,751 / 39,222 位（含手工补充的毛泽东简介） | 全唐诗/全宋诗作者小传 + 全宋词词人简介，按作者朝代消歧，OpenCC 转简 |
 | 平仄 | 260,444 首 | 全唐诗/全宋诗逐字平仄，按正文行对齐；原始 JSON 104 MiB → 打包 4.9 MiB（入库 6.7 MiB） |
-| 词牌 | 88,347 首 / 2,723 个词牌 | 21,474 首来自全宋词/花间集/南唐/宋词三百首正文比对、纳兰性德、毛泽东词；66,746 首来自 xiu-ze「体裁=词」标题首段提取（不再限于已有词牌名）；旧库词卷 21,371 首按标题补全缺失词牌；正文存于 `poems.cipai` |
+| 词牌 | 89,225 首 / 2,729 个词牌 | 21,474 首来自全宋词/花间集/南唐/宋词三百首正文比对、纳兰性德、毛泽东词；66,746 首来自 xiu-ze「体裁=词」标题首段提取；旧库词卷 21,371 首按标题补全缺失词牌，另对未入映射的唐五代词按词谱匹配/来源提示补判 878 首；正文存于 `poems.cipai` |
 | 异文 | 46,246 首 / 46,357 组 | 与全唐诗、全宋诗、全宋词、御定全唐詩、元曲、花间集、南唐二主词、纳兰性德、曹操诗集、唐诗三百首、宋词三百首、诗经、楚辞逐字比对，只存差异字 |
 
 > 与 chinese-poetry 正文重合度：87.8% 文本完全一致，其余主要是异体字/异文/断句差异；人工核验后真正缺失仅《清明》1 首。
@@ -114,19 +116,29 @@ CREATE VIRTUAL TABLE poem_fts USING fts5(
 | 古体诗 | 乐府诗 | 乐府旧题/新题、相和/杂曲/歌辞/竹枝词/琴操等，句式自由 |
 | 古体诗 | 歌行 | 标题含歌/行/吟/谣/引，篇幅较长（≥8 分句），句式自由 |
 | 古体诗 | 诗经 / 楚辞 | 诗经（四言为主，重章叠句）；楚辞（骚体，多「兮」字） |
-| 词 | 词 | 必须有词牌（`cipai`），标题含词牌名，长短句，缺词牌记为校验问题 |
+| 词 | 词 | 必须有词牌（`cipai`），标题含词牌名，长短句；统一排版：只用逗号「，」和句号「。」、以句号断句分行；缺词牌/排版不符记为校验问题 |
 | 曲 | 曲 | 曲牌体/剧曲，可加衬字，句法灵活 |
 | 韵文/其他 | 赋、文、赞、铭、颂、偈颂、联 | 韵散结合或应用文体，只校验非空、标点存在 |
 | 特殊 | **残篇** | 残句/断句/佚句/缺词文/存目/短句（≤10 字且无标点）；不要求完整句数与标点 |
 | 其他 | 新诗、其他 | 未归入以上类别 |
 
-校验问题码（`poem_validation.issues`）：`empty` 正文为空、`end_punct` 末尾缺标点、`no_sentence_punct` 缺句末标点、`line_punct` 行尾缺标点、`sentence_punct` 句末标点数量不足、`meter` 句数/字数不符格律、`no_cipai` 词缺词牌、`cipai_title` 标题未含词牌名、`no_punct` 缺标点、`incomplete_text` 正文残缺（缺词文/缺字）。
+校验问题码（`poem_validation.issues`）：`empty` 正文为空、`end_punct` 末尾缺标点、`no_sentence_punct` 缺句末标点、`line_punct` 行尾缺标点、`sentence_punct` 句末标点数量不足、`meter` 句数/字数不符格律、`no_cipai` 词缺词牌、`cipai_title` 标题未含词牌名、`no_punct` 缺标点、`incomplete_text` 正文残缺（缺词文/缺字）、`ci_format` 词排版非统一格式。
 
 #### 本轮标点整理
 
 - **纳兰性德词**：旧库 257 首来自 `volume_370`，段落合并时丢了句末标点（如「夜深千帐灯风一更」）。现按 chinese-poetry 纳兰词原 `para` 段落边界为 256 首补回缺失的标点与换行（`tools/data/cp_nalan.json`），保留旧库用字；剩余 1 首原已完整。
 - **其它缺标点/缺句读**：与 xiu-ze 同篇（正文 token 相同）比对补全 100 首（86 首有平仄数据只注入标点、保持原分行以维持平仄逐行对齐；14 首无平仄数据采用 xiu-ze 分行），1 首无标点七律自动补「，。」并分行；屈原《云中君》按标准文本补标点（正文逐字一致）；67 首补末尾句号；1,921 首末尾为逗号/分号者改为句号；414 首近体诗/排律按「两句一联」规范分行与句末标点。
-- **校验结果**：1,103,278 首中 **618 首**（0.056%）仍有结构/标点问题，绝大多数为原始录入残缺（「（缺词文）」、缺字「□」、唐词无词牌名等），全部保存在 `poem_validation` 表中可逐条查询。体裁分布：七言律诗 254,094、七言绝句 219,265、五言律诗 189,108、五言古诗 94,058、词 89,128、五言绝句 42,984、七言古诗 37,490、曲 32,628、杂言诗 27,803、五言排律 23,124、乐府诗 15,862、联 14,446、偈颂 14,149、歌行 12,456、残篇 10,135、四言诗 8,173、六言诗 5,667、七言排律 5,573、赞 3,388、赋 2,407、楚辞 472、颂 335、诗经 305、铭 135、文 77、其他 15、新诗 1。
+- **校验结果**：1,103,278 首中 **614 首**（0.056%）仍有结构/标点问题，绝大多数为原始录入残缺（「（缺词文）」、缺字「□」、唐词无词牌名等），全部保存在 `poem_validation` 表中可逐条查询。体裁分布：七言律诗 254,073、七言绝句 219,206、五言律诗 189,056、五言古诗 94,050、词 90,183、五言绝句 42,958、七言古诗 37,423、曲 32,628、杂言诗 26,914、五言排律 23,122、乐府诗 16,211、联 14,446、偈颂 14,149、歌行 12,453、残篇 10,134、四言诗 7,909、六言诗 5,655、七言排律 5,573、赞 3,388、赋 2,407、楚辞 472、颂 335、诗经 305、铭 135、文 77、其他 15、新诗 1。
+
+#### 词牌统一与排版标准
+
+- **体裁统一**：原构建先分类后应用 `cipai_map`，导致一批唐五代词（如冯延巳、李煜、温庭筠的《菩萨蛮》）被误判为「杂言诗/七言古诗」。现改为分类前先加载词牌映射，并对未入映射的标题即词牌的唐五代词用词谱结构匹配/来源提示补判（+878 首）；除残篇 15 首、题作「相和歌辞/杂曲歌辞」的乐府诗 6 首外，带词牌的篇目全部归为「词」。
+- **排版标准**：全部词作统一为「**逗号 + 句号**」形式——只保留「，」和「。」（原词谱的顿号也统一为逗号），按词谱断句并在每个句末用句号分行，不再出现全句号或一句/两句随意回车。
+- **词谱依据**：`tools/cipai_format.py` 使用两份词谱模板（`tools/data/cipai_patterns.json`，由 `tools/build_cipai_patterns.py` 生成）：
+  - 龙榆生《唐宋词格律》（wmjordan/longyusheng.org 的 XML，153 调 203 格，264 个名称含别名）——覆盖 61,687 首；
+  - 钦定词谱（hulbji/couyun，MIT，817 调 2,289 格）——覆盖 15,385 首；
+  - 其余 13,111 首（小令/别名/长调变体/残损）按统一回退规则处理：已有句号分行、行内逗号，全句号原文按两句一行合并成「……，……。」。
+- 例：《浣溪沙》按龙榆生格律排成「7，7，7。／7，7。／7。」，《菩萨蛮》为四行「7，7。／5，5。／5，5。／5，5。」，《念奴娇》《水调歌头》每句一行、句内逗号、行末句号；同一词牌在旧库/xiu-ze 中的不同排版已全部统一，所有 90,183 首词均通过格式校验（0 条 `ci_format` 问题）。
 
 ### 数据与体积
 
@@ -134,11 +146,11 @@ CREATE VIRTUAL TABLE poem_fts USING fts5(
 | :--- | :--- |
 | 记录数 | 1,103,278（370 卷 369,597 + 补缺 1 + 毛泽东诗词 126 + xiu-ze 733,554） |
 | 作者 / 朝代 / 出处 | 39,222 / 15 / 1,093 |
-| 体裁 / 校验 | 27 种体裁；618 首（0.056%）未通过结构校验，存于 `poem_validation` |
-| 预置库未压缩 | 552.3 MiB（579,121,152 字节）：poems 316.9、FTS 141.2、标题索引 37.9、体裁索引 20.6、作者索引 11.7、词牌索引 10.3、平仄 6.7、作者 3.6、异文 1.4 |
-| `poetry.db.br`（assets，不入 git） | 263.4 MiB（276,223,946 字节，brotli -q 11） |
+| 体裁 / 校验 | 27 种体裁；614 首（0.056%）未通过结构校验，存于 `poem_validation` |
+| 预置库未压缩 | 552.2 MiB（579,031,040 字节）：poems 316.8、FTS 141.2、标题索引 37.9、体裁索引 20.6、作者索引 11.7、词牌索引 10.3、平仄 6.7、作者 3.6、异文 1.4 |
+| `poetry.db.br`（assets，不入 git） | 263.2 MiB（276,036,914 字节，brotli -q 11） |
 | 首次启动解压后装机占用 | 约 552 MiB |
-| debug APK | 约 301.5 MiB（316,145,578 字节，含 assets、未 minify） |
+| debug APK | 约 301.3 MiB（315,958,546 字节，含 assets、未 minify） |
 
 构建脚本自带校验：记录数一致、`PRAGMA integrity_check`、FTS5 integrity-check、FTS 与 LIKE 全量对拍（明月/春风/相思/静夜思/复照青苔/多词/三字词）、残留繁体检查。
 
@@ -157,7 +169,8 @@ CREATE VIRTUAL TABLE poem_fts USING fts5(
 #    a. open-chinese/poetry-collection@9005ef8 的 volumes/ → dataset/volumes/
 #    b. xiu-ze 先秦至清 CSV → dataset/xiuze/（脚本下载）
 sh dataset/xiuze/download.sh                     # 下载 xiu-ze 先秦至清 CSV（约 229 MiB）
-#    c. tools/data/*.json / *.bin：由 chinese-poetry@b8594f81 预处理生成，见 tools/data/README.md
+#    c. 词谱排版模板：由 tools/build_cipai_patterns.py 生成 tools/data/cipai_patterns.json，见 tools/data/README.md
+#    d. tools/data/*.json / *.bin：其余由 chinese-poetry@b8594f81 预处理生成，见 tools/data/README.md
 
 # 1) 构建数据库（需要 dataset/volumes/*.json、dataset/xiuze/*.csv 与 tools/data/*）
 python3 -m venv tools/.venv
@@ -180,6 +193,6 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - 补充语料：[xiu-ze/Poetry](https://github.com/xiu-ze/Poetry)（Chinese-Poetry-Corpus），commit `d6e78060`，README 说明「收集自互联网」，仓库未声明 license
 - 繁简转换：[OpenCC](https://github.com/BYVoid/OpenCC) `t2s`
 
-> **仓库只保存代码、文档与下载/构建脚本**：诗词源数据与生成库均不入 git（体积大且与预置库内容重复）——`dataset/volumes/`（151.5 MiB）、`dataset/xiuze/*.csv`（229 MiB）、`tools/data/*.json|*.bin`（11.9 MiB）与 `app/src/main/assets/poetry.db.br`（263.4 MiB）都在 `.gitignore` 中，按「开发」步骤可在本地重新下载/构建。
+> **仓库只保存代码、文档与下载/构建脚本**：诗词源数据与生成库均不入 git（体积大且与预置库内容重复）——`dataset/volumes/`（151.5 MiB）、`dataset/xiuze/*.csv`（229 MiB）、`tools/data/*.json|*.bin`（约 12 MiB）与 `app/src/main/assets/poetry.db.br`（263.2 MiB）都在 `.gitignore` 中，按「开发」步骤可在本地重新下载/构建。
 
 已知源数据问题：存在内容重复条目、少量拉丁字母/占位符（□、○）等录入噪声、14 条空标题、部分 `collection_info` 缺失；异文/平仄来自 chinese-poetry 的不同整理版本与自动标注，仅供阅读参考。
