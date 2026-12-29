@@ -45,7 +45,8 @@ PLACEHOLDER_CHARS = "□○■�▢"
 
 def is_meter_char(ch):
     o = ord(ch)
-    return is_poem_char(ch) or ch in PLACEHOLDER_CHARS or 0xE000 <= o <= 0xF8FF
+    # ∴ 是王夫之诗中以符号入诗的字(如「哭笑双遮∴字眼」), 按一字计
+    return is_poem_char(ch) or ch in PLACEHOLDER_CHARS or ch == "∴" or 0xE000 <= o <= 0xF8FF
 
 
 def clause_lengths(content):
@@ -244,6 +245,8 @@ def is_fragment_title(title, content):
     t = (title or "").strip()
     if re.search(r"（缺词文）|缺词文|（下缺）|（上缺）", content or ""):
         return True
+    if "残篇" in t:
+        return True
     if re.search(r"^(句|断句|残句|佚句|逸句|残篇|残诗)(\s|$|其|·|・)", t):
         return True
     if re.search(r"(断句|残句|佚句|逸句|残篇|残诗)$", t):
@@ -256,13 +259,19 @@ def is_fragment_title(title, content):
 def title_marker_genre(title):
     """从标题判定明显非近体的体裁(乐府、联、偈颂、赞、铭、赋、颂)。"""
     t = (title or "").strip()
+    if re.match(r"^【[^】]+】", t):
+        return "曲"
     if re.match(
         r"^(相和歌辞|杂曲歌辞|杂歌谣辞|鼓吹曲辞|横吹曲辞|郊庙歌辞|燕射歌辞|"
         r"清商曲辞|舞曲歌辞|琴曲歌辞|近代曲辞|新乐府辞|琴操)", t
     ) or "乐府" in t or "歌辞" in t:
         return "乐府诗"
-    if re.search(r"竹枝词|竹枝歌|柳枝词", t):
+    if re.search(r"竹枝|采莲曲|棹歌|水鼓子宫辞|高兴歌酒赋", t):
         return "乐府诗"
+    if "父母恩重赞" in t:
+        return "赞"
+    if re.search(r"一字至七字|一至七字|三五七言|一韵至七", t):
+        return "杂言诗"
     if re.search(r"(联句|对联|集字联|[寿挽贺嘲]联|联)$", t):
         return "联"
     if "偈" in t or "颂古" in t:
@@ -448,8 +457,8 @@ def validate_poem(genre, title, content, cipai=None):
             pass
         elif not cipai or len(cipai) < 2:
             issues.append("no_cipai")
-        elif cipai not in title and extract_cipai_prefix(title) is None:
-            issues.append("cipai_title")
+        # 说明: 有部分词作标题只题事由而未含词牌(如查慎行《晓过清江浦》、陶安《应制次韵石城秦淮》),
+        # 词牌可由词谱格律比对确定; 因而不再把「标题未含词牌名」单独判为结构错误。
         if not re.search(r"[。！？!?]", clean):
             issues.append("no_sentence_punct")
         ci_lines = [ln.strip() for ln in strip_notes(content).split("\n") if ln.strip()]
@@ -462,6 +471,55 @@ def validate_poem(genre, title, content, cipai=None):
     if "（缺" in content or "缺词文" in content:
         issues.append("incomplete_text")
     return sorted(set(issues))
+
+
+
+def normalize_couplet_punctuation(content):
+    """近体诗/排律: 按「两句一联」修正逗号/句号, 不改动文字与原有换行(保持平仄行对齐)。
+
+    每联出句用「，」、对句用「。」；括号注释内的标点不参与分句。
+    用于补齐原库录入时把句号误作逗号(或全逗号)的篇目。
+    """
+    s = content or ""
+    if not s:
+        return s
+    out = []
+    depth = 0
+    clause_idx = 0
+    last_tok_idx = len(out)
+    for ch in s:
+        if ch in "（(":
+            depth += 1
+            out.append(ch)
+            continue
+        if ch in "）)":
+            depth = max(0, depth - 1)
+            out.append(ch)
+            continue
+        if depth == 0 and ch in "，,。.！？!?；;：:":
+            if clause_idx % 2 == 0:
+                mark = "，"
+            else:
+                mark = ch if ch in "！？!?" else "。"
+            out.append(mark)
+            clause_idx += 1
+            last_tok_idx = len(out)
+        else:
+            out.append(ch)
+            if depth == 0 and not ch.isspace() and ch not in "【】[]《》「」『』“”‘’":
+                last_tok_idx = len(out)
+    text = "".join(out)
+    # 末尾若缺句末标点则补句号
+    stripped = text.rstrip()
+    if stripped and stripped[-1] not in "。！？!?）)】]":
+        # 若末尾是括号注(如（…）), 在其前补句号
+        m = re.search(r"[（(][^）)]*[）)]$", stripped)
+        if m:
+            stripped = stripped[:m.start()].rstrip() + "。" + m.group(0)
+        else:
+            stripped = stripped + "。"
+        text = stripped + text[len(text.rstrip()):]
+    return text
 
 
 def normalize_regulated_punctuation(genre, content):

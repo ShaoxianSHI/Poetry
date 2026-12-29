@@ -16,6 +16,7 @@ tools/out/
 dataset/volumes/
 dataset/xiuze/*.csv
 tools/data/*.json
+!tools/data/erratum.json
 tools/data/*.bin
 app/src/main/assets/poetry.db.br
 tools/out/poetry.db
