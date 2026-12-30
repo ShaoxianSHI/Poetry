@@ -161,7 +161,7 @@ fun VariantDialog(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    "本库与 chinese-poetry 各版本比对，仅列出用字不同处（标点以本库为准）",
+                    "本库与各版本、辑本比对，仅列出用字不同处（标点以本库为准）",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

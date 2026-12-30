@@ -13,7 +13,9 @@
   tools/.venv/bin/python tools/build_db.py [--input dataset/volumes] [--out tools/out/poetry.db]
 """
 import argparse
+import array
 import csv
+import difflib
 import glob
 import hashlib
 import json
@@ -71,7 +73,7 @@ DYNASTY_ORDER = [
 ]
 # 原库朝代名 -> 统一朝代名
 DYNASTY_RENAME = {"周": "先秦", "晋": "魏晋"}
-DB_VERSION = 9
+DB_VERSION = 10
 EXPECTED_RECORDS = 369597
 
 # cp_variants.json 里的来源编码 -> 展示名
@@ -162,6 +164,163 @@ def content_digest(content: str) -> bytes:
     if not key:
         return b""
     return hashlib.blake2b(key.encode("utf-8"), digest_size=12).digest()
+
+
+PUNCT_STRIP_RE = re.compile(r"[\s·・•．.：:，,。.！？!?、；;（）()\[\]【】《》<>「」『』“”‘’\"'—–_/\-]+")
+_CN_DIGITS = {"〇": "0", "零": "0", "一": "1", "二": "2", "两": "2", "三": "3",
+              "四": "4", "五": "5", "六": "6", "七": "7", "八": "8", "九": "9"}
+_CN_NUM_RE = re.compile(r"[〇零一二三四五六七八九十百千两]+")
+
+
+def cn_num_to_int(s: str) -> str:
+    if all(c in _CN_DIGITS for c in s):
+        return str(int("".join(_CN_DIGITS[c] for c in s)))
+    total = 0
+    num = 0
+    for ch in s:
+        if ch in _CN_DIGITS:
+            num = int(_CN_DIGITS[ch])
+        elif ch == "十":
+            total += (num or 1) * 10
+            num = 0
+        elif ch == "百":
+            total += (num or 1) * 100
+            num = 0
+        elif ch == "千":
+            total += (num or 1) * 1000
+            num = 0
+    return str(total + num)
+
+
+def title_norm_for_dedup(title: str) -> str:
+    """标题比较用规范化: 去标点/空白/大小写, 中文数字转阿拉伯数字 (其四二 == 其四十二)."""
+    t = PUNCT_STRIP_RE.sub("", title or "").lower()
+    return _CN_NUM_RE.sub(lambda m: cn_num_to_int(m.group(0)), t)
+
+
+def dedup_max_distance(length: int) -> int:
+    """近重复阈值: 短篇 d<=1~3, 长篇放宽到 <=6 且约 <=6% 字数 (避免不同长诗误并)."""
+    if length < 50:
+        return min(3, max(1, length // 6)) if length >= 8 else 1
+    return min(6, max(3, (length * 6 + 50) // 100))
+
+
+def bounded_edit_distance(a: str, b: str, k: int) -> int:
+    """Levenshtein 距离, 超过 k 返回 k+1 (banded DP)."""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > k:
+        return k + 1
+    m = min(la, lb)
+    i = 0
+    while i < m and a[i] == b[i]:
+        i += 1
+    j = 0
+    while j < m - i and a[la - 1 - j] == b[lb - 1 - j]:
+        j += 1
+    a = a[i:la - j if j else la]
+    b = b[i:lb - j if j else lb]
+    la, lb = len(a), len(b)
+    if la == 0:
+        return lb if lb <= k else k + 1
+    if lb == 0:
+        return la if la <= k else k + 1
+    if abs(la - lb) > k:
+        return k + 1
+    inf = k + 1
+    prev = [inf] * (lb + 1)
+    for jj in range(min(lb, k) + 1):
+        prev[jj] = jj
+    for ii in range(1, la + 1):
+        cur = [inf] * (lb + 1)
+        jlo = max(1, ii - k)
+        jhi = min(lb, ii + k)
+        if jlo == 1:
+            cur[0] = ii
+        minrow = inf
+        ai = a[ii - 1]
+        for jj in range(jlo, jhi + 1):
+            v = prev[jj - 1] + (0 if ai == b[jj - 1] else 1)
+            d = prev[jj] + 1
+            if d < v:
+                v = d
+            ins = cur[jj - 1] + 1
+            if ins < v:
+                v = ins
+            cur[jj] = v
+            if v < minrow:
+                minrow = v
+        if minrow > k:
+            return k + 1
+        prev = cur
+    return prev[lb]
+
+
+def apply_variant_ops_tokens(tokens: str, ops_str: str) -> str:
+    """按 App Variants.kt 的规则把异文 ops 应用到正文 token 序列, 重建异文版本 token 文本."""
+    bypos: dict[int, list[tuple[str, str]]] = {}
+    for item in ops_str.split(";"):
+        colon = item.find(":")
+        if colon <= 0:
+            continue
+        gt = item.find(">", colon + 1)
+        if gt < 0:
+            continue
+        try:
+            pos = int(item[:colon])
+        except ValueError:
+            continue
+        bypos.setdefault(pos, []).append((item[colon + 1:gt], item[gt + 1:]))
+    out = []
+    ti = 0
+    n = len(tokens)
+    while ti < n:
+        here = bypos.get(ti)
+        if here:
+            consumed = sum(len(o) for o, _ in here)
+            if consumed == 0:
+                for _, v in here:
+                    out.append(v)
+                out.append(tokens[ti])
+                ti += 1
+            else:
+                for o, v in here:
+                    if not o:
+                        out.append(v)
+                    else:
+                        ti += len(o)
+                        out.append(v)
+        else:
+            out.append(tokens[ti])
+            ti += 1
+    if n in bypos:
+        for o, v in bypos[n]:
+            out.append(v)
+    return "".join(out)
+
+
+def tokens_to_variant_ops(base: str, target: str) -> str:
+    """生成相对 base 的异文 ops, 使 App renderVariantText(base, ops) 得到 target 的 token 序列."""
+    if base == target:
+        return ""
+    if not base:
+        return ""
+    sm = difflib.SequenceMatcher(None, base, target, autojunk=False)
+    ops: list[list] = []
+    n = len(base)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        ours = base[i1:i2]
+        var = target[j1:j2]
+        if tag == "insert" and i1 == n:
+            # App 不会处理 pos == tokenCount 的插入, 折入最后一个字
+            if ops and ops[-1][0] + len(ops[-1][1]) == n:
+                ops[-1][2] += var
+            else:
+                ops.append([n - 1, base[-1], base[-1] + var])
+            continue
+        ops.append([i1, ours, var])
+    return ";".join(f"{p}:{o}>{v}" for p, o, v in ops)
 
 
 def clean_xiuze_content(content: str) -> str:
@@ -729,7 +888,6 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
             records = json.load(fh)
         raw_records += len(records)
         poem_rows = []
-        fts_rows = []
         for r in records:
             pid += 1
 
@@ -899,7 +1057,6 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 dropped_old += 1
             else:
                 poem_rows.append((pid, ub, title, aid, did, cid, content, cipai, genre))
-                fts_rows.append((pid, bigrams(title), bigrams(content)))
                 uuid_to_pid[ub.hex()] = pid
             dg = content_digest(content)
             if dg:
@@ -909,7 +1066,6 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
             all_out_chars.update(content)
 
         con.executemany(insert_poem, poem_rows)
-        con.executemany(insert_fts, fts_rows)
         con.commit()
         if fi % 50 == 0 or fi == len(files):
             print(f"  [{fi:3d}/{len(files)}] {pid:7d} records  {time.time()-t0:6.1f}s", flush=True)
@@ -989,7 +1145,6 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 dropped_supp += 1
             else:
                 con.execute(insert_poem, (pid, ub, title, aid, did, cid, content, cipai, genre))
-                con.execute(insert_fts, (pid, bigrams(title), bigrams(content)))
                 uuid_to_pid[ub.hex()] = pid
             dg = content_digest(content)
             if dg:
@@ -1014,7 +1169,6 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     if xiuze_map:
         print("  loading xiu-ze dataset into db ...", flush=True)
         batch_poem = []
-        batch_fts = []
         for dg, (title, dyn_name, author, raw_genre, content) in xiuze_map.items():
             if dg in seen_digests:
                 xiuze_dup_existing += 1
@@ -1100,23 +1254,382 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 f"xiuze|{title}|{author}|{content}".encode("utf-8"), digest_size=16
             ).digest()
             batch_poem.append((pid, ub, title, aid, did, None, content, cipai, genre))
-            batch_fts.append((pid, bigrams(title), bigrams(content)))
             all_out_chars.update(title)
             all_out_chars.update(content)
             xiuze_added += 1
             if len(batch_poem) >= 20000:
                 con.executemany(insert_poem_xz, batch_poem)
-                con.executemany(insert_fts, batch_fts)
                 batch_poem.clear()
-                batch_fts.clear()
         if batch_poem:
             con.executemany(insert_poem_xz, batch_poem)
-            con.executemany(insert_fts, batch_fts)
         con.commit()
         print(f"  xiu-ze: total {xiuze_total}, added {xiuze_added}, dup-existing {xiuze_dup_existing}, "
               f"dup-self {xiuze_dup_self}, skipped {xiuze_skipped}, cipai {xiuze_cipai} "
               f"({len(xiuze_cipai_added)} kinds)", flush=True)
         print(f"  xiu-ze added by dynasty: {dict(xiuze_by_dyn.most_common())}", flush=True)
+
+    # ---- 全库去重: 完全重复 + 极少量用字差异的近重复 (合并并记录异文) ----
+    print("  global dedup: scanning poems ...", flush=True)
+    old_end = raw_records + supplement_records
+    existing_variant_lines: dict[int, list[str]] = {}
+    variant_missing_uuid = 0
+    if VARIANTS_FILE.exists():
+        vd_all = json.loads(VARIANTS_FILE.read_text(encoding="utf-8")).get("poems") or {}
+        for uuid_hex, entries in vd_all.items():
+            poem_id = uuid_to_pid.get(uuid_hex)
+            if poem_id is None:
+                variant_missing_uuid += 1
+                continue
+            if poem_id in replaced_content_ids:
+                continue
+            vlines = []
+            for codes, ops in entries:
+                names = "、".join(VARIANT_SOURCE_NAMES[c] for c in codes if c in VARIANT_SOURCE_NAMES)
+                if names:
+                    vlines.append(f"{names}|{ops}")
+            if vlines:
+                existing_variant_lines[poem_id] = vlines
+
+    max_id = con.execute("SELECT max(id) FROM poems").fetchone()[0] or 0
+    tokens_arr: list = [None] * (max_id + 1)
+    titles_arr: list = [None] * (max_id + 1)
+    ntitles_arr: list = [None] * (max_id + 1)
+    author_arr = array.array("i", [0]) * (max_id + 1)
+    coll_arr = array.array("i", [0]) * (max_id + 1)
+    cipai_arr = array.array("b", [0]) * (max_id + 1)
+    genre_arr = array.array("b", [0]) * (max_id + 1)
+    genre_ids: dict = {}
+    pids = []
+    for pid_, title_, aid_, cid_, cipai_, genre_, content_ in con.execute(
+        "SELECT id,title,author_id,collection_id,cipai,genre,content FROM poems ORDER BY id"
+    ):
+        pids.append(pid_)
+        titles_arr[pid_] = title_
+        ntitles_arr[pid_] = title_norm_for_dedup(title_)
+        author_arr[pid_] = aid_ or 0
+        coll_arr[pid_] = cid_ or 0
+        cipai_arr[pid_] = 1 if cipai_ else 0
+        gid = genre_ids.get(genre_)
+        if gid is None:
+            gid = len(genre_ids) + 1
+            genre_ids[genre_] = gid
+        genre_arr[pid_] = gid
+        toks_ = "".join(ch for ch in content_.lower() if is_token_char(ch))
+        tokens_arr[pid_] = toks_
+
+    tok_freq: Counter = Counter()
+    for ch, cnt in all_out_chars.items():
+        lc = ch.lower()
+        if is_token_char(lc):
+            tok_freq[lc] += cnt
+
+    # 候选对: 同(作者,标题) / 正文前8字 / 后8字 / 中部8字 任一块相同
+    pairs: set = set()
+
+    def _collect_block_pairs(blocks):
+        add = pairs.add
+        for v in blocks.values():
+            nv = len(v)
+            if nv < 2:
+                continue
+            for i in range(nv):
+                a = v[i]
+                for j in range(i + 1, nv):
+                    b = v[j]
+                    add((a, b) if a < b else (b, a))
+
+    blocks = {}
+    for p_ in pids:
+        t_ = tokens_arr[p_]
+        if t_:
+            blocks.setdefault(t_[:8], []).append(p_)
+    _collect_block_pairs(blocks); del blocks
+    blocks = {}
+    for p_ in pids:
+        t_ = tokens_arr[p_]
+        if t_:
+            blocks.setdefault(t_[-8:], []).append(p_)
+    _collect_block_pairs(blocks); del blocks
+    blocks = {}
+    for p_ in pids:
+        t_ = tokens_arr[p_]
+        if t_ and len(t_) >= 12:
+            mid = len(t_) // 2
+            blocks.setdefault(t_[mid - 4:mid + 4], []).append(p_)
+    _collect_block_pairs(blocks); del blocks
+    blocks = {}
+    for p_ in pids:
+        if tokens_arr[p_]:
+            blocks.setdefault((author_arr[p_], ntitles_arr[p_]), []).append(p_)
+    _collect_block_pairs(blocks); del blocks
+    print(f"  global dedup: {len(pids)} poems, {len(pairs)} candidate pairs", flush=True)
+
+    exact_pairs = []
+    near_candidates = []
+    ortho_counts: Counter = Counter()
+    for a, b in pairs:
+        ta, tb = tokens_arr[a], tokens_arr[b]
+        if ta == tb:
+            exact_pairs.append((a, b))
+            continue
+        if not ta or not tb:
+            continue
+        lmax = max(len(ta), len(tb))
+        limit = dedup_max_distance(lmax)
+        if abs(len(ta) - len(tb)) > limit:
+            continue
+        d = bounded_edit_distance(ta, tb, max(limit, 3))
+        if d <= limit:
+            near_candidates.append((a, b, d))
+        if d <= 3 and len(ta) == len(tb) and author_arr[a] == author_arr[b] and ntitles_arr[a] == ntitles_arr[b]:
+            diffs = [(ta[i], tb[i]) for i in range(len(ta)) if ta[i] != tb[i]]
+            if 1 <= len(diffs) <= 3:
+                for x, y in diffs:
+                    ortho_counts[(x, y) if x < y else (y, x)] += 1
+    del pairs
+
+    parent = list(range(max_id + 1))
+
+    def _find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a, b):
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for a, b in exact_pairs:
+        _union(a, b)
+
+    ortho_cache: dict = {}
+
+    def is_ortho(x, y):
+        if x == y or x in "�\ufffd" or y in "�\ufffd":
+            return True
+        key = (x, y) if x < y else (y, x)
+        v = ortho_cache.get(key)
+        if v is None:
+            v = ortho_counts.get(key, 0) > 0 or min(tok_freq.get(x, 0), tok_freq.get(y, 0)) < 500
+            ortho_cache[key] = v
+        return v
+
+    skipped_series_index = 0
+    skipped_mirror = 0
+    accepted_near = 0
+    for a, b, d in near_candidates:
+        if author_arr[a] == author_arr[b]:
+            ta, tb = ntitles_arr[a], ntitles_arr[b]
+            if ta != tb:
+                # 其一/其二 等编号不同: 组诗不同首, 不因模板句近似误并
+                if re.sub(r"\d+", "#", ta) == re.sub(r"\d+", "#", tb):
+                    skipped_series_index += 1
+                    continue
+                tka, tkb = tokens_arr[a], tokens_arr[b]
+                if len(tka) == len(tkb):
+                    lim = dedup_max_distance(max(len(tka), len(tkb)))
+                    diffs = [(tka[i], tkb[i]) for i in range(len(tka)) if tka[i] != tkb[i]]
+                    if 1 <= len(diffs) <= lim:
+                        tda = set(titles_arr[a]) ^ set(titles_arr[b])
+                        if all(x in tda and y in tda for x, y in diffs) and not all(is_ortho(x, y) for x, y in diffs):
+                            # 标题与正文同步换字 (如 花舞·贵客/嘉客…): 系列组诗不同首
+                            skipped_mirror += 1
+                            continue
+        _union(a, b)
+        accepted_near += 1
+
+    size = [0] * (max_id + 1)
+    for p_ in pids:
+        size[_find(p_)] += 1
+    comps_tmp: dict = {}
+    for p_ in pids:
+        r = _find(p_)
+        if size[r] > 1:
+            comps_tmp.setdefault(r, []).append(p_)
+    cluster_list = [sorted(v) for v in comps_tmp.values()]
+    del comps_tmp, size, exact_pairs, near_candidates
+
+    all_cluster_pids = [p_ for v in cluster_list for p_ in v]
+    con.execute("DROP TABLE IF EXISTS temp.dedup_cluster_ids")
+    con.execute("CREATE TEMP TABLE dedup_cluster_ids(id INTEGER PRIMARY KEY)")
+    for i in range(0, len(all_cluster_pids), 20000):
+        con.executemany("INSERT OR IGNORE INTO dedup_cluster_ids(id) VALUES (?)",
+                        [(p_,) for p_ in all_cluster_pids[i:i + 20000]])
+    line_counts: dict = {}
+    for p_, content_ in con.execute(
+        "SELECT p.id,p.content FROM poems p JOIN dedup_cluster_ids t ON t.id=p.id"
+    ):
+        line_counts[p_] = tuple(
+            sum(1 for ch in line.lower() if is_token_char(ch)) for line in content_.split("\n")
+        )
+    con.execute("DROP TABLE dedup_cluster_ids")
+
+    gb_cache: dict = {}
+
+    def gb_ok(ch):
+        v = gb_cache.get(ch)
+        if v is None:
+            try:
+                ch.encode("gb2312")
+                v = True
+            except Exception:
+                v = False
+            gb_cache[ch] = v
+        return v
+
+    gpen_cache: dict = {}
+
+    def gb_penalty(p_):
+        v = gpen_cache.get(p_)
+        if v is not None:
+            return v
+        n = sum(1 for ch in tokens_arr[p_] if not gb_ok(ch))
+        n += sum(1 for ch in titles_arr[p_] if ch.isalnum() and not gb_ok(ch))
+        gpen_cache[p_] = n
+        return n
+
+    author_names = {aid: name for name, aid in authors.items()}
+    coll_names = {cid: key[0] for key, cid in collections.items()}
+
+    def dedup_source_label(p_, canon_p_):
+        if p_ <= raw_records:
+            base = coll_names.get(coll_arr[p_]) or "旧库"
+        elif p_ <= old_end:
+            base = coll_names.get(coll_arr[p_]) or "补遗"
+        else:
+            base = "xiu-ze"
+        label = base
+        if author_arr[p_] != author_arr[canon_p_]:
+            aname = author_names.get(author_arr[p_], "")
+            if aname:
+                label += f"（{aname}）"
+        return re.sub(r"[、|;\r\n]+", lambda m: "·" if m.group(0) == "、" else " ", label).strip() or "异本"
+
+    def pingze_compatible(canon_p_, donor_p_):
+        if line_counts.get(canon_p_) != line_counts.get(donor_p_):
+            return False
+        tc, td = tokens_arr[canon_p_], tokens_arr[donor_p_]
+        if tc == td:
+            return True
+        if not tc or len(tc) != len(td):
+            return False
+        for x, y in zip(tc, td):
+            if x != y:
+                key = (x, y) if x < y else (y, x)
+                if ortho_counts.get(key, 0) <= 0:
+                    return False
+        return True
+
+    dedup_drop: set = set()
+    pingze_migrate: dict = {}
+    final_variant_lines = dict(existing_variant_lines)
+
+    for members in cluster_list:
+        same_genre = len({genre_arr[p_] for p_ in members}) == 1
+
+        def _score(p_):
+            ms = (
+                (4 if p_ in pingze_ids else 0)
+                + (3 if p_ in existing_variant_lines else 0)
+                + (1 if cipai_arr[p_] else 0)
+                + (1 if coll_arr[p_] else 0)
+                + (1 if p_ <= old_end else 0)
+            )
+            aname = author_names.get(author_arr[p_], "")
+            anon = 1 if same_genre and re.match(r"^(?:无名氏|佚名|不详|缺名|待考|未详|未知|□)", aname) else 0
+            return (gb_penalty(p_), anon, -len(tokens_arr[p_]), -ms, p_)
+
+        canon_pid = min(members, key=_score)
+        for p_ in members:
+            if p_ != canon_pid:
+                dedup_drop.add(p_)
+        for p_ in members:
+            final_variant_lines.pop(p_, None)
+
+        if canon_pid not in pingze_ids or canon_pid in stale_pingze_ids:
+            donors = [
+                p_ for p_ in members
+                if p_ != canon_pid and p_ in pingze_ids and p_ not in stale_pingze_ids
+                and pingze_compatible(canon_pid, p_)
+            ]
+            if donors:
+                donors.sort(key=lambda p_: sum(
+                    1 for x, y in zip(tokens_arr[canon_pid], tokens_arr[p_]) if x != y
+                ))
+                pingze_migrate[canon_pid] = donors[0]
+
+        canon_toks = tokens_arr[canon_pid]
+        vlines = []
+        if canon_pid in existing_variant_lines:
+            vlines.extend(existing_variant_lines[canon_pid])
+        dedup_ops_labels: dict = {}
+        for mom in members:
+            if mom == canon_pid:
+                continue
+            donor_toks = tokens_arr[mom]
+            if mom in existing_variant_lines:
+                for line_ in existing_variant_lines[mom]:
+                    bar = line_.find("|")
+                    if bar <= 0:
+                        continue
+                    sources, ops = line_[:bar], line_[bar + 1:]
+                    target = apply_variant_ops_tokens(donor_toks, ops)
+                    new_ops = tokens_to_variant_ops(canon_toks, target)
+                    if new_ops:
+                        vlines.append(f"{sources}|{new_ops}")
+            if donor_toks != canon_toks:
+                ops = tokens_to_variant_ops(canon_toks, donor_toks)
+                if ops:
+                    label = dedup_source_label(mom, canon_pid)
+                    labs = dedup_ops_labels.setdefault(ops, [])
+                    if label not in labs:
+                        labs.append(label)
+        for ops, labs in dedup_ops_labels.items():
+            vlines.append(f"{'、'.join(labs)}|{ops}")
+        if vlines:
+            seen = set()
+            uniq = []
+            for ln in vlines:
+                if ln not in seen:
+                    seen.add(ln)
+                    uniq.append(ln)
+            final_variant_lines[canon_pid] = uniq
+
+    dedup_removed = len(dedup_drop)
+    if dedup_drop:
+        drop_list = sorted(dedup_drop)
+        for i in range(0, len(drop_list), 1000):
+            con.executemany("DELETE FROM poems WHERE id=?", [(p_,) for p_ in drop_list[i:i + 1000]])
+        con.commit()
+        validation_rows = [r for r in validation_rows if r[0] not in dedup_drop]
+        validation_issue_counts = Counter()
+        for _, issues_ in validation_rows:
+            for issue_ in issues_.split(","):
+                if issue_:
+                    validation_issue_counts[issue_] += 1
+
+    merged_variant_lines = final_variant_lines
+    pingze_drop_ids = drop_poem_ids | dedup_drop
+    dedup_cluster_count = len(cluster_list)
+    print(f"  global dedup: {dedup_cluster_count} clusters, removed {dedup_removed} poems "
+          f"(near accepted {accepted_near}, skip series-index {skipped_series_index}, skip mirror-series {skipped_mirror}; "
+          f"pingze migrate {len(pingze_migrate)}; variant rows {len({k: v for k, v in merged_variant_lines.items() if v})})", flush=True)
+    del tokens_arr, titles_arr, ntitles_arr, author_arr, coll_arr, cipai_arr, genre_arr, line_counts, pids, cluster_list, all_cluster_pids
+
+    # ---- FTS5 bigram (去重后统一写入, 避免删除 contentless FTS 行) ----
+    print("  building FTS ...", flush=True)
+    fts_batch = []
+    for pid_, title_, content_ in con.execute("SELECT id,title,content FROM poems ORDER BY id"):
+        fts_batch.append((pid_, bigrams(title_), bigrams(content_)))
+        if len(fts_batch) >= 20000:
+            con.executemany(insert_fts, fts_batch)
+            fts_batch.clear()
+    if fts_batch:
+        con.executemany(insert_fts, fts_batch)
+    con.commit()
+    print(f"  FTS built in {time.time()-t0:.1f}s", flush=True)
 
     # ---- 按实际入库篇目重新统计 (作者异名合并/朝代修正/重复剔除后) ----
     genre_counts = Counter({g: n for g, n in con.execute("SELECT genre, count(*) FROM poems GROUP BY genre")})
@@ -1152,6 +1665,9 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     author_rows = []
     bio_count = 0
     for name, aid in authors.items():
+        acount = author_counts.get(aid, 0)
+        if acount == 0:
+            continue
         dc = author_dynasty.get(aid)
         did = dc.most_common(1)[0][0] if dc else None
         bio = None
@@ -1181,12 +1697,13 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                     break
         if bio:
             bio_count += 1
-        author_rows.append((aid, name, did, author_counts.get(aid, 0), bio))
+        author_rows.append((aid, name, did, acount, bio))
     con.executemany("INSERT INTO authors(id, name, dynasty_id, poem_count, bio) VALUES (?,?,?,?,?)", author_rows)
     print(f"  authors: {len(author_rows)} (bio: {bio_count})", flush=True)
+    used_coll_ids = {r[0] for r in con.execute("SELECT DISTINCT collection_id FROM poems WHERE collection_id IS NOT NULL")}
     con.executemany(
         "INSERT INTO collections(id, collection, volume, section, chapter) VALUES (?,?,?,?,?)",
-        [(i, k[0], k[1], k[2], k[3]) for k, i in collections.items()],
+        [(i, k[0], k[1], k[2], k[3]) for k, i in collections.items() if i in used_coll_ids],
     )
 
     # ---- 词牌名: 通过内容比对 全宋词/花间集/南唐/纳兰/毛词 得到的权威映射 (按 uuid 对齐) ----
@@ -1212,9 +1729,11 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
 
     # ---- 平仄 (chinese-poetry strains, 2bit/字 打包, 260k+ 首) ----
     pingze_count = 0
+    migrated_pingze: dict = {}
     if PINGZE_FILE.exists():
         raw = PINGZE_FILE.read_bytes()
         rows = []
+        donor_to_canon_pingze = {v: k for k, v in pingze_migrate.items()}
         pos = 0
         prev_id = 0
         n_raw = len(raw)
@@ -1239,34 +1758,32 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
                 if byte < 0x80:
                     break
                 shift += 7
-            if poem_id not in stale_pingze_ids and poem_id not in drop_poem_ids:
-                rows.append((poem_id, sqlite3.Binary(raw[pos:pos + blen])))
+            blob = raw[pos:pos + blen]
             pos += blen
+            if poem_id in donor_to_canon_pingze:
+                migrated_pingze[donor_to_canon_pingze[poem_id]] = blob
+                continue
+            if poem_id not in stale_pingze_ids and poem_id not in pingze_drop_ids:
+                rows.append((poem_id, sqlite3.Binary(blob)))
+        for canon_p_, blob in migrated_pingze.items():
+            if canon_p_ not in stale_pingze_ids and canon_p_ not in pingze_drop_ids:
+                rows.append((canon_p_, sqlite3.Binary(blob)))
         con.executemany("INSERT INTO poem_pingze(poem_id, data) VALUES (?,?)", rows)
         pingze_count = len(rows)
-        print(f"  pingze: {pingze_count} poems ({len(raw)/1048576:.2f} MiB packed)", flush=True)
+        print(f"  pingze: {pingze_count} poems ({len(raw)/1048576:.2f} MiB packed, migrated {len(migrated_pingze)})", flush=True)
 
-    # ---- 异文 (与 chinese-poetry 各版本的差异字) ----
+    # ---- 异文 (chinese-poetry 各版本 + 全局去重合并的异本差异) ----
     variants_count = 0
-    if VARIANTS_FILE.exists():
-        vd = json.loads(VARIANTS_FILE.read_text(encoding="utf-8"))["poems"]
-        rows = []
-        missing_uuid = 0
-        for uuid_hex, entries in vd.items():
-            poem_id = uuid_to_pid.get(uuid_hex)
-            if poem_id is None:
-                missing_uuid += 1
-                continue
-            if poem_id in replaced_content_ids:
-                continue
-            lines = []
-            for codes, ops in entries:
-                names = "、".join(VARIANT_SOURCE_NAMES[c] for c in codes if c in VARIANT_SOURCE_NAMES)
-                lines.append(f"{names}|{ops}")
-            rows.append((poem_id, "\n".join(lines)))
+    rows = [
+        (poem_id, "\n".join(lines))
+        for poem_id, lines in merged_variant_lines.items()
+        if lines
+    ]
+    if rows:
         con.executemany("INSERT INTO poem_variants(poem_id, data) VALUES (?,?)", rows)
         variants_count = len(rows)
-        print(f"  variants: {variants_count} poems (unmatched uuid: {missing_uuid})", flush=True)
+    print(f"  variants: {variants_count} poems (unmatched uuid: {variant_missing_uuid}, "
+          f"groups: {sum(1 for _, d_ in rows for _ in d_.split(chr(10)))})", flush=True)
 
     # 逐字 繁->简 映射
     tmap = convert_t2s_map(cc)
@@ -1291,11 +1808,13 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     con.commit()
 
     # 元信息写入数据库
-    actual_records = (raw_records - dropped_old) + (supplement_records - dropped_supp) + xiuze_added
+    actual_records = (raw_records - dropped_old) + (supplement_records - dropped_supp) + xiuze_added - dedup_removed
     meta = {
         "version": str(DB_VERSION),
         "records": str(actual_records),
-        "deduped_poems": str(dropped_old + dropped_supp + dropped_xiuze),
+        "deduped_poems": str(dropped_old + dropped_supp + dropped_xiuze + dedup_removed),
+        "dedup_clusters": str(dedup_cluster_count),
+        "dedup_near_removed": str(dedup_removed),
         "supplement": str(supplement_records),
         "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": "open-chinese/poetry-collection@9005ef8 volumes/ + chinese-poetry/chinese-poetry@b8594f81 + Sam-byte1/jinzhao-android@6eb0f0ee (毛泽东诗词) + xiu-ze/Poetry@" + XIUZE_COMMIT[:8] + " (先秦至清)",
@@ -1331,7 +1850,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
         "validation_issues": con.execute("SELECT count(*) FROM poem_validation").fetchone()[0],
     }
     print("  counts:", counts)
-    print(f"  dedupe: old {dropped_old}, supplement {dropped_supp}, xiuze {dropped_xiuze}, total dropped {dropped_old+dropped_supp+dropped_xiuze}")
+    print(f"  dedupe: erratum drop old {dropped_old}, supplement {dropped_supp}, xiuze {dropped_xiuze}; global dedup {dedup_removed}; total dropped {dropped_old+dropped_supp+dropped_xiuze+dedup_removed}")
     print("  genre counts:", con.execute("SELECT genre, count(*) FROM poems GROUP BY genre ORDER BY 2 DESC").fetchall())
     print("  validation by issue:", con.execute(
         "SELECT issues, count(*) FROM poem_validation GROUP BY issues ORDER BY 2 DESC LIMIT 15"
@@ -1340,7 +1859,7 @@ def build(input_dir: Path, out_path: Path, skip_brotli: bool = False):
     print("  dynasties:", con.execute("SELECT id, name, poem_count FROM dynasties ORDER BY id").fetchall())
     print("  top cipai:", con.execute("SELECT name, poem_count FROM cipai_stats ORDER BY poem_count DESC, name ASC LIMIT 8").fetchall())
     assert counts["poems"] == actual_records, "poems count mismatch"
-    assert actual_records == (raw_records - dropped_old) + (supplement_records - dropped_supp) + xiuze_added
+    assert actual_records == (raw_records - dropped_old) + (supplement_records - dropped_supp) + xiuze_added - dedup_removed
     assert counts["no_genre"] == 0, "some poems have no genre"
     assert counts["validation_issues"] == len(validation_rows)
     assert counts["pingze"] == pingze_count and counts["variants"] == variants_count
