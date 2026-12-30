@@ -1,9 +1,9 @@
 package com.poetry.app.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,14 +17,15 @@ import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -36,11 +37,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -109,7 +108,6 @@ fun RandomScreen(vm: MainViewModel) {
                 RandomPoemPage(
                     poemId = id,
                     onAuthorClick = { authorId, name -> vm.push(Route.Author(authorId, name)) },
-                    onOpenDetail = { vm.openPoem(id) },
                 )
             } else {
                 RandomPlaceholder(
@@ -161,7 +159,6 @@ private fun RandomPlaceholder(
 private fun RandomPoemPage(
     poemId: Long,
     onAuthorClick: (Long, String) -> Unit,
-    onOpenDetail: () -> Unit,
 ) {
     val repo = rememberRepository()
     var poem by remember(poemId) { mutableStateOf<PoemDetail?>(null) }
@@ -204,7 +201,7 @@ private fun RandomPoemPage(
             CircularProgressIndicator()
         }
 
-        else -> RandomPoemContent(poem = poem!!, onAuthorClick = onAuthorClick, onOpenDetail = onOpenDetail)
+        else -> RandomPoemContent(poem = poem!!, onAuthorClick = onAuthorClick)
     }
 }
 
@@ -212,20 +209,22 @@ private fun RandomPoemPage(
 private fun RandomPoemContent(
     poem: PoemDetail,
     onAuthorClick: (Long, String) -> Unit,
-    onOpenDetail: () -> Unit,
 ) {
-    val lineHeight = 34.sp
     val lineStyle = MaterialTheme.typography.bodyLarge.copy(
         fontFamily = FontFamily.Serif,
         fontSize = 20.sp,
-        lineHeight = lineHeight,
+        lineHeight = 34.sp,
         letterSpacing = 0.5.sp,
     )
-    // 不在 Pager 页内嵌同方向 verticalScroll: AndroidX PagerNestedScrollContentTest 表明
-    // 同方向可滚动子项会吃掉高速 fling, 导致 Pager 不翻页。长诗放不下时提供"查看全文"进详情页。
+    val scrollState = remember(poem.id) { ScrollState(0) }
+    // 只有正文实际超出一屏时才启用页内滚动; 短诗/短词禁用 inner scroll,
+    // 避免同方向 scrollable 吃掉拖拽/高速 fling, 让 VerticalPager 直接接管手势。
+    val contentScrollEnabled = scrollState.maxValue > 0
+    // 固定字号、完整显示正文; 正文滚到底后由 VerticalPager 接管继续滑动切换下一首。
     Column(
         Modifier
             .fillMaxSize()
+            .verticalScroll(scrollState, enabled = contentScrollEnabled)
             .padding(horizontal = 24.dp, vertical = 18.dp),
     ) {
         Text(
@@ -272,34 +271,11 @@ private fun RandomPoemContent(
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Spacer(Modifier.height(20.dp))
 
-        var truncated by remember(poem.id) { mutableStateOf(false) }
-        BoxWithConstraints(
-            Modifier
-                .fillMaxWidth()
-                .weight(1f),
-        ) {
-            val lineHeightDp = with(LocalDensity.current) { lineHeight.toDp() }
-            val maxLines = ((maxHeight - 40.dp) / lineHeightDp).toInt().coerceAtLeast(1)
-            SelectionContainer {
-                Text(
-                    text = poem.content,
-                    style = lineStyle,
-                    maxLines = maxLines,
-                    overflow = TextOverflow.Ellipsis,
-                    onTextLayout = { result -> truncated = result.hasVisualOverflow },
-                )
-            }
-            if (truncated) {
-                TextButton(
-                    onClick = onOpenDetail,
-                    modifier = Modifier.align(Alignment.BottomEnd),
-                ) {
-                    Text("查看全文")
-                }
-            }
+        SelectionContainer {
+            Text(text = poem.content, style = lineStyle)
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(24.dp))
         val source = poem.sourceLabel
         if (source != null) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -310,6 +286,6 @@ private fun RandomPoemContent(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(24.dp))
     }
 }
