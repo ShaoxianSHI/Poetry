@@ -20,3 +20,6 @@ tools/data/*.json
 tools/data/*.bin
 app/src/main/assets/poetry.db.br
 tools/out/poetry.db
+
+# 本机协作约定，不入版本控制
+AGENTS.md
