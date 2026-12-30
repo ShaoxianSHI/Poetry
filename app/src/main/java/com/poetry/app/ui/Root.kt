@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -158,6 +159,7 @@ private fun MainContent(vm: MainViewModel) {
                     .padding(padding),
             ) {
                 when (tab) {
+                    Route.RandomTab -> RandomScreen(vm)
                     Route.AuthorsTab -> AuthorsTabScreen(vm, authorsTabState)
                     else -> SearchScreen(vm, searchListState)
                 }
@@ -229,6 +231,13 @@ private fun PoetryBottomBar(
                 onClick = { onSelect(Route.SearchTab) },
                 icon = { Icon(Icons.Default.Search, contentDescription = null) },
                 label = { Text("搜索") },
+                colors = itemColors,
+            )
+            NavigationBarItem(
+                selected = selected == Route.RandomTab,
+                onClick = { onSelect(Route.RandomTab) },
+                icon = { Icon(Icons.Default.Refresh, contentDescription = null) },
+                label = { Text("随机") },
                 colors = itemColors,
             )
             NavigationBarItem(

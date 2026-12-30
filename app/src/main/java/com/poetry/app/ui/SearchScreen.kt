@@ -32,13 +32,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
@@ -92,7 +90,6 @@ fun SearchScreen(vm: MainViewModel, listState: LazyListState) {
     val state by vm.searchState.collectAsStateWithLifecycle()
     val dynasties by vm.dynasties.collectAsStateWithLifecycle()
     val cipaiList by vm.cipaiList.collectAsStateWithLifecycle()
-    val randomLoading by vm.randomLoading.collectAsStateWithLifecycle()
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val inputFocusRequester = remember { FocusRequester() }
@@ -163,12 +160,10 @@ fun SearchScreen(vm: MainViewModel, listState: LazyListState) {
             state.conditions.isEmpty() -> SearchLanding(
                 dynasties = dynasties,
                 cipaiList = cipaiList,
-                randomLoading = randomLoading,
                 onKeywordClick = vm::selectKeyword,
                 onAuthorClick = vm::selectAuthor,
                 onCipaiClick = vm::selectCipai,
                 onDynastyClick = { vm.selectDynasty(it.name) },
-                onRandom = vm::openRandomPoem,
             )
 
             state.loading && state.poems.isEmpty() ->
@@ -349,12 +344,10 @@ private fun ActiveConditionsRow(
 private fun SearchLanding(
     dynasties: List<DynastyItem>,
     cipaiList: List<CipaiItem>,
-    randomLoading: Boolean,
     onKeywordClick: (String) -> Unit,
     onAuthorClick: (String) -> Unit,
     onCipaiClick: (String) -> Unit,
     onDynastyClick: (DynastyItem) -> Unit,
-    onRandom: () -> Unit,
 ) {
     Column(
         Modifier
@@ -473,26 +466,9 @@ private fun SearchLanding(
                 }
             }
         }
-        Spacer(Modifier.height(24.dp))
-
-        FilledTonalButton(
-            onClick = onRandom,
-            enabled = !randomLoading,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp),
-        ) {
-            if (randomLoading) {
-                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-            } else {
-                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-            }
-            Spacer(Modifier.width(8.dp))
-            Text("随便读一首")
-        }
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(16.dp))
         Text(
-            "共收录 1,103,278 首诗词曲赋，支持按标题、作者、诗句关键词检索。",
+            "共收录 981,453 首诗词曲赋，支持按标题、作者、诗句关键词检索。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

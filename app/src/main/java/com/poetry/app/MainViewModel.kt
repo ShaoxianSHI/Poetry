@@ -25,6 +25,7 @@ sealed interface DbState {
 
 sealed interface Route {
     data object SearchTab : Route
+    data object RandomTab : Route
     data object AuthorsTab : Route
     data class Poem(val id: Long, val terms: List<String> = emptyList()) : Route
     data class Author(val id: Long, val name: String) : Route
@@ -63,7 +64,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val searchState = MutableStateFlow(SearchUiState())
     val dynasties = MutableStateFlow<List<DynastyItem>>(emptyList())
     val cipaiList = MutableStateFlow<List<CipaiItem>>(emptyList())
+    /** 随机诗词序列(仅保存在内存中, 退出/重新打开应用即清空) */
+    val randomIds = MutableStateFlow<List<Long>>(emptyList())
+    val randomCurrentIndex = MutableStateFlow(0)
     val randomLoading = MutableStateFlow(false)
+    val randomError = MutableStateFlow<String?>(null)
 
     private var searchJob: Job? = null
     private var prepareJob: Job? = null
@@ -97,6 +102,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openTab(route: Route) {
         backStack.value = emptyList()
         tab.value = route
+        if (route == Route.RandomTab) ensureRandomFeed()
     }
 
     fun push(route: Route) {
@@ -111,17 +117,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         push(Route.Poem(id, terms))
     }
 
-    fun openRandomPoem() {
+    /** 进入随机页时确保已有一首; 首次进入生成第 1 首 */
+    fun ensureRandomFeed() {
+        if (randomIds.value.isEmpty() && !randomLoading.value) appendRandomPoem()
+    }
+
+    /**
+     * 向随机序列末尾追加一首新的随机诗词。
+     * 序列只存在内存中: 不写入数据库/SharedPreferences, 退出或重新打开软件后自动清空。
+     */
+    fun appendRandomPoem() {
         if (randomLoading.value) return
+        randomLoading.value = true
+        randomError.value = null
         viewModelScope.launch {
-            randomLoading.value = true
             try {
-                val id = repo.randomPoemId()
-                if (id != null) openPoem(id)
+                val exclude = randomIds.value.lastOrNull()?.let { setOf(it) } ?: emptySet()
+                val id = repo.randomPoemId(exclude)
+                if (id != null) {
+                    randomIds.update { it + id }
+                } else {
+                    randomError.value = "暂时没有找到诗词"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.e(TAG, "随机诗词加载失败", t)
+                randomError.value = t.message ?: "加载失败"
             } finally {
                 randomLoading.value = false
             }
         }
+    }
+
+    fun onRandomPageChanged(index: Int) {
+        if (index >= 0) randomCurrentIndex.value = index
     }
 
     // ------------------------------------------------------------------ 搜索

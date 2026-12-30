@@ -372,15 +372,16 @@ class PoetryRepository(private val database: PoetryDatabase) {
         return out
     }
 
-    suspend fun randomPoemId(): Long? {
+    suspend fun randomPoemId(excludeIds: Set<Long> = emptySet()): Long? {
         val maxId = database.query { conn ->
             conn.prepare("SELECT max(id) FROM poems").use { st ->
                 if (st.step()) st.getLong(0) else 0L
             }
         }
         if (maxId <= 0L) return null
-        repeat(6) {
+        repeat(12) {
             val cand = Random.nextLong(1L, maxId + 1L)
+            if (cand in excludeIds) return@repeat
             val exists = database.query { conn ->
                 conn.prepare("SELECT 1 FROM poems WHERE id = ?").use { st ->
                     st.bindLong(1, cand)
@@ -389,7 +390,12 @@ class PoetryRepository(private val database: PoetryDatabase) {
             }
             if (exists) return cand
         }
-        return null
+        // 极小概率随机命中大量空洞时, 回退为一次真正的随机行
+        return database.query { conn ->
+            conn.prepare("SELECT id FROM poems ORDER BY random() LIMIT 1").use { st ->
+                if (st.step()) st.getLong(0) else null
+            }
+        }
     }
 
     // ------------------------------------------------------------------ helpers
